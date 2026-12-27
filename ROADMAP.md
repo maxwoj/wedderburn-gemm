@@ -66,6 +66,26 @@
 ## Phase 4B — Bremner Non-Semisimple Radical Quotient & Skew-Dual Compiler (`[PROVEN]` — `Exp 006`)
 - `[PROVEN]` (`Exp 006`, `src/radical_decomp.hpp`, `tests/test_phase4b_radical.mm`) Dickson–Cartan trace-form radical extraction ($\mathrm{Rad}(\mathcal{A}) = \ker(G)$), orthogonal Levi quotient $\mathcal{S} = \mathcal{A}/\mathcal{N} \to$ Maehara–Murota, polar-orthogonalized free-module generator ($J, \tau \in O(s)$), fail-closed $\mathcal{N}^2 \neq 0$ rejection (`R[x]/(x^3)`), and 3-term Metal 4 GPU codegen for **Dual Numbers** (`d=2`), **Dual Quaternions $\mathbb{D}\mathbb{H}$** (`SE(3)`, `d=8`, `37.29 Eff TF/s`, `8×` wt cut), and **3D PGA $\mathrm{Cl}(3,0,1)$** (`d=16`, **`66.09 Eff TF/s`**, `81%` ALU, **`16×` wt cut**), verified on blind $O(8)/O(16)$-scrambled tensors (`0` failures).
 
-## Phase 5 — Future Extensions (`[HYPOTHESIS]` / `[SPECULATIVE]`)
-- Optional **fused `wb_rad_pack` + `wb_prep`** & persistent radical weight caching for `DH(SE3)` / `3D PGA`.
-- Optional **CUDA / PTX (`sm_89`/`sm_90`/`sm_120`)** backend (deferred per `CirnoMars` Contract Section 8 until `Exp 020b` proves spinor-aligned algebraic width beats Dense outright).
+## Phase 5 — Production Acceleration, Cross-Platform CUDA & General Algebraic CLI
+
+> **Consumer Context (`CirnoMars Exp 020b` & `Exp 020c`, `2026-12-27`):** `CirnoMars` integrated `exports/cirnomars_v0.4/` with zero manual bridge shaders (`16/16` parity gates PASS, `18.1×` faster `Opt`). Both algebraic rungs now beat Dense outright on Russian Tolstoy `8xT` BPC: **`Spinor_D528`** ($\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2$, `2×` cut, `-0.0074 bpc`, `K+2=2.038`, `Lyap=-0.0437`) and **`QuatH_D768`** ($\mathbb{H}$, `4×` cut, `-0.0134 bpc` at matched core-projection bytes). At the `16 MiB` SRAM flagship tier, **`QuatH_D2496`** (`15.83 MiB`, `208` Glial heads) has `Opt` solved (`93.1 ms`, `11%` of step time) — leaving **`QuatH` `F+B` (`722.2 ms`, `89%` of step time, currently `16M` `STABLE`)** as the #1 bottleneck, and unlocking the deferred CUDA/PTX contract gate.
+
+### Phase 5A (`v0.5`) — Fused `RM ↔ Howell–Lafon 8M` & Persistent `8M` Weight Packing (`[IN PROGRESS]` — `Exp 007`)
+- **Goal:** Eliminate the `2.00×` FLOP overhead of `16M` `QuatH` `F+B` (and test `3M` on `C` / `Spinor`) without paying `3×` separate `prep`/`recombine` DRAM passes.
+- **Deliverables:**
+  1. **Single-Pass Fused Row-Major ↔ `MIN_MUL` Bridges (`codegen.hpp`):**
+     - `wb_rm_to_minmul_{U,W}_{h,c}_{f16,f32}` (directly transforms Row-Major `[BT, d*K_a]` activations / `dY` into `8M` / `3M` bilinear planes `[R, BT, K_a]` in one pass — zero intermediate SoA buffer!).
+     - `wb_soa_to_minmul_V_{h,c}_{f32_to_f16,f32}` (packs `W[d, K_a, N_a]` **once per step** into persistent `V_hat[R, K_a, N_a]` shared by BOTH `fwd` and `bwd_dA`!).
+     - `wb_minmul_{W,U}_to_rm_{h,c}_f32` (directly recombines `Q_hat[R, BT, N_a]` into Row-Major `[BT, d*N_a]` with `alpha/beta` in one pass!).
+     - Inline dispatch helper `wb_dispatch_minmul_m4` & `WB_ALGEBRAS` metadata in `wedderburn_abi.h` (`v0.5`, 100% backward-compatible superset of `v0.4`).
+  2. **Empirical Higham Safety Envelope Audit:** Measure `8M FP16` vs `16M FP16` accuracy across realistic `CirnoMars` $S^{11}$ spinor activations + `PolarNS5`-orthogonalized weights AND synthetic `10^0`–`10^4` component skew ladders.
+  3. **Full `V3_spinD1_haar` `F+B` Shape Benchmark (`D=768`, `D=1344`, `D=2496` at `BT=6144`):** Benchmark all 9 projection shapes (`fwd + bwd_dA + bwd_dB`) on Apple M5 Pro comparing `v0.4` (`16M`) vs `v0.5` (Fused `8M`) vs `Dense M4`.
+  4. Export verified **`exports/cirnomars_v0.5/`** with SHA-256 `MANIFEST.md` and `Exp 007` with 5-Class Hostile Review.
+- **Falsification Gate:** `0` parity failures (`fp32 < 1e-6`, `m4_fp16 < 2e-3`, CS-dot + centered FD), `8M FP16` verified safe on balanced $S^{11}$ + `PolarNS5` distributions (`relL2 < 1e-3`), and net `≥ 1.35×` `F+B` speedup on `QuatH_D2496` (`BT=6144`) over `v0.4` `16M`.
+
+### Phase 5B — Portable NVIDIA CUDA / PTX Backend (`sm_89` / `sm_90` / `sm_120`) (`[HYPOTHESIS]`)
+- **Goal:** Emit standalone zero-dependency `.cu` / `.cuh` kernels (`wmma` / `mma.sync` FP16→FP32 Tensor Cores + FP32) from the exact same Maehara–Murota IR (`C`, `H`, `Cl(3,0)`, `R[D4]`, minimal spinor `Cl(3,0) ↷ C^2`, and `C4-POLAR`), enabling cloud GPU offload for `CirnoMars` flagship training.
+- **Falsification Gate:** Clean compilation (`nvcc --std=c++20`), `C5` parity against FP64 oracle (`< 1e-6` FP32 / `< 2e-3` FP16), and `≥ 1.3×` speedup on wide algebraic projections vs cuBLAS dense baseline.
+
+### Phase 5C — General Structure-Constant CLI & Radical/PGA Packaging (`[HYPOTHESIS]`)
+- **Goal:** Wire Stage 1B (`Dual`, `DH(SE3)`, `3D PGA Cl(3,0,1)`, fused `wb_rad_pack`, persistent radical weights) into `wb_compile` (`--with-radical`, `--spec <file.json>`) so external users can compile arbitrary finite-dimensional associative algebras from raw structure-constant tables into verified Metal 4 + ARM64 NEON + CUDA kernels.
