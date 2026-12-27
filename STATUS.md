@@ -1,28 +1,26 @@
 # `wedderburn-gemm` — Producer Status & CirnoMars Sync Dashboard
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
-> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** / **`v0.2`** full 4-algebra superset)
-> **Last Updated:** `2026-12-27 18:45 CET`
+> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** / **`v0.2`** / **`v0.3`** consumer-zero-bridge + GPU `C4-POLAR` superset)
+> **Last Updated:** `2026-12-27 20:15 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 2B — Full 4-Algebra Compiler (`C`, `H`, `Cl(3,0)`, `R[D4]`) & Clean-Room `@ElliotHaisee` Reproduction `[PROVEN]` (`Exp 003`)!**
-  - **All `30/30` verification gates PASS (`0` failures):** `4/4` multi-core ARM64 NEON (`< 5.98e-7`), `20/20` Metal GPU `C5` (`fwd/bwd_dA/bwd_dB/b1/CS-dot/GPU-FD` on unaligned `103×99×19`), and `6/6` **blind $O(d)$-scrambled** end-to-end Stage 0 → Stage 4 → M5 Pro Metal 4 GPU gates (`make test-scrambled-gpu`) proving **zero hand-coding**.
-  - **Apple M5 Pro `M=K=N=1024` Metal 4 Headline Numbers (exceeding hardware physical ceilings via exact algebraic FLOP compression at `2.1%–4.5%` DRAM WtBW):**
-    - **`R[D4]` (`12M`, `5.33×` cut):** **`102.05 Eff TFLOP/s`** (`m4_fp16`, **`3.35×` above M5 Pro FP16 HW peak**), **`33.47 Eff TFLOP/s`** (`fp32`, **`4.29×` above FP32 HW peak**), **`1,029.9 Eff GFLOP/s`** (`1.03 TF/s`) on multi-core ARM64 NEON (`256^3`)!
-    - **`Cl(3,0)` (`32M/24M`, `2.0×–2.67×` cut, `8×` weight cut):** **`47.88 Eff TFLOP/s`** (`m4_fp16`, **`1.57×` above FP16 HW peak**), **`16.59 Eff TFLOP/s`** (`fp32_minmul`, **`2.13×` above FP32 HW peak**), `659.3 Eff GFLOP/s` on NEON!
-    - **`H` (`16M/8M`, `4×` weight cut):** **`34.03 Eff TFLOP/s`** (`m4_fp16_minmul`, `1.12×` HW peak) / **`29.61 Eff TFLOP/s`** (`m4_fp16` Higham-safe, `97% ALU`), **`12.38 Eff TFLOP/s`** (`fp32_minmul`), `293.4 Eff GFLOP/s` on NEON!
-    - **`C` (`4M/3M`, `2×` weight cut):** **`27.65 Eff TFLOP/s`** (`m4_fp16`, `91% ALU`), **`8.17 Eff TFLOP/s`** (`fp32_minmul`), `198.1 Eff GFLOP/s` on NEON!
+- **Active Phase:** **Phase 3 (`v0.3`, isolated worktree branch `phase3-v03`) `[PROVEN]` (`Exp 004`)!**
+  - Built directly from profiling `CirnoMars Exp 020` without disturbing `main` or `v0.2`:
+    1. **Auto-Generated Single-Pass Row-Major & FP32→FP16 Bridges** (`wb_rm_to_wb_<alg>_{f16,f32}`, `wb_wb_to_rm_<alg>_f32`, `wb_wbpack_<alg>_f32_to_f16`, generic `wb_rm_to_soa_*`/`wb_soa_to_rm_*`) — eliminates `MARS`'s manual `exp020_wb_bridge.metal` completely (`8/8 PASS`, `≤ 6.53e-07` FP32 / `≤ 3.51e-04` FP16).
+    2. **Persistent Wedderburn-Space (`wb_space`) & `alpha/beta` Batched GEMMs** — flips `Cl(3,0)` `D=1344` from `0.70×` to **`1.30×` faster** than Dense M4 FP16 (`0.591 vs 0.766 ms`), `1344→2688` to **`1.45×`**, and `D=2688` to **`1.83×` faster** (`2.804 vs 5.130 ms`) with `8×` fewer weights.
+    3. **Zero-Sync, Zero-Transpose On-GPU Metal 4 & Multi-Core NEON `C4-POLAR` `PolarNS5`** (`16/16 PASS`: `≤ 6.28e-07` GPU FP32 / NEON, `≤ 1.71e-03` GPU FP16 across square/tall/wide/zero) — **`10.4×–16.8×` faster than CPU in FP32** and **`33.5×–48.3×` faster than CPU (`2.66×–25.31×` faster than Dense Metal 4!) in FP16**: `Cl(3,0) D=1344` drops from `19.06 ms` (CPU) to **`0.395 ms`** (`9.55×` vs Dense); `Cl(3,0) D=2688` drops from `105.15 ms` to **`2.206 ms`** (`13.78×` vs Dense); `R[D4] D=2688` hits **`1.187 ms`** (`25.31×` vs Dense)!
 - **Latest Exported Bundles for `CirnoMars`:**
-  - **`exports/cirnomars_v0.2/`** (**Full 4-Algebra Release — `C`, `H`, `Cl(3,0)`, `R[D4]`**, ready for **`CirnoMars Exp 020a` & `Exp 020b`**!):
-    - `wedderburn_abi.h` — SHA-256 `fb91aa3d22d5f98e59e97f97913fbdd93182b03287c6f1387ad724f7d9001261`
-    - `wedderburn_cpu.h` — SHA-256 `f7b8ea4eff5f50151f82f19357b007950634ad3c0d40802c7e24f62af60de792`
-    - `wedderburn_kernels.metal` — SHA-256 `61248ba9ee628b70356c5abc4303e1b6b2f7d82fa99ac6ed97cc79e0b518cca7`
-    - [MANIFEST.md](./exports/cirnomars_v0.2/MANIFEST.md)
-  - **`exports/cirnomars_v0.1/`** *(preserved intact — minimal $\mathbb{C}+\mathbb{H}$ MVP bundle for `Exp 020a`)*
-- **Next Up (Phase 3 — `CirnoMars Exp 020`):** Import `exports/cirnomars_v0.2/` into `CirnoMars/prototypes/phase5/generated_wb/` and run controlled Dense vs. Quaternion $\mathbb{H}$ (`Exp 020a`) vs. Clifford $\mathrm{Cl}(3,0)$ (`Exp 020b`) spinor projection ablations (including keeping `Cl(3,0)` weights/activations in Wedderburn-packed $M_2(\mathbb{C})$ space across layers to eliminate the `~0.45 ms` DRAM pack/unpack tax at `D=1344`).
+  - **`exports/cirnomars_v0.3/`** *(on `phase3-v03` worktree — ready to swap into `CirnoMars` once current `v0.2` run finishes!)*:
+    - `wedderburn_abi.h` — SHA-256 `b896add89d7384c9f651e5c059069c7c29fe0ef196ce5176c63a20c894f7fe58`
+    - `wedderburn_cpu.h` — SHA-256 `975dcc45c6f8b282b1af9d8202c8be9ebf301980520c846b1600ab15538de377`
+    - `wedderburn_kernels.metal` — SHA-256 `66f7179bed282004e2e5f24a1c17a4974b2421e4ad468028a2a7ce27e5a236de`
+    - [MANIFEST.md](./exports/cirnomars_v0.3/MANIFEST.md)
+  - **`exports/cirnomars_v0.2/`** & **`exports/cirnomars_v0.1/`** *(preserved byte-for-byte untouched)*
+- **Previous Phase (`Exp 003`, `[PROVEN]`):** Full 4-algebra compiler (`30/30` gates `PASS`, `102.05 Eff TF/s` `R[D4]`, `47.88 Eff TF/s` `Cl(3,0)`, `1.03 Eff TF/s` NEON, blind $O(d)$-scrambled GPU proof).
 
 ---
 
@@ -38,10 +36,10 @@
 | **`C4-FWD`** | `wb_gemm_fwd_<alg>_<prec>` + Packed Block-Wedderburn (`fp32`, `sg_fp16`, `m4_fp16`) | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md): vectorized `half2`/`float2` pack/unpack + `WB_ALGEBRAS` metadata ABI |
 | **`C4-BWD`** | Exact automatic backward `bwd_dA` & `bwd_dB` (`beta=0` & `beta=1`) | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md): all 4 algebras + 3 blind $O(d)$-scrambled algebras `PASS` (`< 6.62e-7` FP32, `< 5.95e-4` FP16, CS-dot + GPU FD) |
 | **`C4-CPU`** | Header-only `wedderburn_cpu.h`: FP64 reference + multi-core ARM64 NEON | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md): all 4 algebras `< 5.98e-7`; up to `1,029.9 Eff GFLOP/s` (`R[D4]`) & `659.3 Eff GFLOP/s` (`Cl(3,0)`) |
-| **`C4-POLAR`** | Orthogonal Wedderburn block-independence of `PolarNS5` (`4×–42.7×` FLOP cut) | **`[PROVEN]`** | [Exp 001](./research/experiments/001-phase0-fp64-wedderburn.md): exact `< 4.55e-15` parity & `< 8.88e-16` algebraic closure |
-| **`C5`** | Numerical gates: FP64 `< 1e-12`, FP32 `< 1e-6`, FP16→FP32 `< 2e-3`, dot + FD | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md): **`30/30 PASS` (`0` failures)** across all 4 algebras, all backends, and blind $O(d)$-scrambled GPU proof |
-| **`C6`** | Apple M5 Pro roofline: `≤ 5%` WtBW + beat dense on `CirnoMars` shapes | **`[PROVEN]`** *(with honest `D=1344` pack-tax note)* | [Exp 003](./research/experiments/003-phase2b-all-algebras.md): WtBW `0.15%–4.5%` (`PASS`); `Cl(3,0)` beats dense at `D=2688` in FP16 (`1.13×`) & FP32 (`1.66×`), and at `D=1344` in FP32 (`1.16×`); standalone `pack/unpack` adds `~0.45 ms` at `D=1344` FP16 (eliminable by keeping $M_2(\mathbb{C})$ packed across layers in Phase 3) |
-| **`C7`** | Export drop-in bundles `exports/cirnomars_v0.1/` & `v0.2/` + SHA-256 `MANIFEST.md` | **`[PROVEN]`** | [v0.1 MANIFEST](./exports/cirnomars_v0.1/MANIFEST.md) & [v0.2 MANIFEST](./exports/cirnomars_v0.2/MANIFEST.md) |
+| **`C4-POLAR`** | Orthogonal Wedderburn block-independence of `PolarNS5` (`4×–42.7×` FLOP cut) | **`[PROVEN]`** | [Exp 001](./research/experiments/001-phase0-fp64-wedderburn.md) (FP64) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md) (**On-GPU Metal 4 + NEON**: `16/16 PASS`, `33.5×–48.3×` faster than CPU, **`2.66×–25.31×` faster than Dense M4**!) |
+| **`C5`** | Numerical gates: FP64 `< 1e-12`, FP32 `< 1e-6`, FP16→FP32 `< 2e-3`, dot + FD | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md) (`30/30 PASS`) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md) (`24/24 PASS`, `0` failures) |
+| **`C6`** | Apple M5 Pro roofline: `≤ 5%` WtBW + beat dense on `CirnoMars` shapes | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md): WtBW `0.15%–4.5%`; Persistent $M_2(\mathbb{C})$ `Cl(3,0)` beats Dense M4 FP16 at **ALL** `CirnoMars` widths (`D=1344`: `1.30×`, `1344→2688`: `1.45×`, `D=2688`: `1.83×`) with `8×` fewer weights! |
+| **`C7`** | Export drop-in bundles `exports/cirnomars_v0.1/`–`v0.3/` + SHA-256 `MANIFEST.md` | **`[PROVEN]`** | [v0.1](./exports/cirnomars_v0.1/MANIFEST.md), [v0.2](./exports/cirnomars_v0.2/MANIFEST.md), & [v0.3 MANIFEST](./exports/cirnomars_v0.3/MANIFEST.md) |
 
 ---
 

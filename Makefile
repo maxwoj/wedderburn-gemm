@@ -8,18 +8,20 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework MetalPerformance
 BUILD_DIR   := build
 EXPORT_V01  := exports/cirnomars_v0.1
 EXPORT_V02  := exports/cirnomars_v0.2
+EXPORT_V03  := exports/cirnomars_v0.3
 TEST_P0     := $(BUILD_DIR)/test_phase0_wedderburn
 WB_COMPILE  := $(BUILD_DIR)/wb_compile
 ROOFLINE    := $(BUILD_DIR)/roofline_metal
 TEST_P2     := $(BUILD_DIR)/test_phase2_metal_neon
 BENCH_ALL   := $(BUILD_DIR)/bench_all_algebras
 TEST_SCRAM  := $(BUILD_DIR)/test_scrambled_gpu
+TEST_P3     := $(BUILD_DIR)/test_phase3_v03
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
 CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 test-phase2 bench-all test-scrambled-gpu roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 test-phase2 bench-all test-scrambled-gpu test-phase3 roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -38,6 +40,9 @@ generate: $(WB_COMPILE)
 generate-v02: $(WB_COMPILE)
 	./$(WB_COMPILE) $(EXPORT_V02) --all
 
+generate-v03: $(WB_COMPILE)
+	./$(WB_COMPILE) $(EXPORT_V03) --all
+
 $(ROOFLINE): benchmarks/roofline_metal.mm | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
@@ -48,6 +53,9 @@ $(BENCH_ALL): benchmarks/bench_all_algebras.mm $(EXPORT_V02)/wedderburn_abi.h $(
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
 $(TEST_SCRAM): tests/test_scrambled_gpu.mm $(CODEGEN_HDR) | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
+$(TEST_P3): tests/test_phase3_v03.mm $(EXPORT_V03)/wedderburn_abi.h $(EXPORT_V03)/wedderburn_cpu.h $(EXPORT_V03)/wedderburn_kernels.metal $(SRC_HEADERS) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
 test-phase0: $(TEST_P0)
@@ -62,10 +70,13 @@ bench-all: generate-v02 $(BENCH_ALL)
 test-scrambled-gpu: $(TEST_SCRAM)
 	./$(TEST_SCRAM)
 
+test-phase3: generate-v03 $(TEST_P3)
+	./$(TEST_P3)
+
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 bench-all test-scrambled-gpu
+test: test-phase0 test-phase3 test-scrambled-gpu
 
 clean:
 	rm -rf $(BUILD_DIR)

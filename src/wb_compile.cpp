@@ -30,7 +30,7 @@ static void write_text(const fs::path& p, const std::string& content) {
 }
 
 int main(int argc, char** argv) {
-  std::string out_dir = (argc >= 2) ? argv[1] : "exports/cirnomars_v0.2";
+  std::string out_dir = (argc >= 2) ? argv[1] : "exports/cirnomars_v0.3";
   bool mvp_only = (argc >= 3 && std::string(argv[2]) == "--mvp");
   fs::create_directories(out_dir);
 

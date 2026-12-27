@@ -46,7 +46,15 @@
 
 ---
 
-## Phase 3 — `CirnoMars` Integration (`Exp 020`: Algebraic Spinor Projections) (`[HYPOTHESIS]`)
+## Phase 3A — Consumer Zero-Bridge, Persistent Wedderburn-Space & On-GPU `C4-POLAR` `PolarNS5` (`v0.3`) (`[PROVEN]` — `Exp 004`)
+- **Goal:** Eliminate all manual consumer glue exposed by `CirnoMars Exp 020` (`exp020_wb_bridge.metal`, repeated weight cast/pack, and CPU-side `PolarNS5`) in an isolated `phase3-v03` worktree without disturbing `main` / `v0.2`.
+- **Deliverables:**
+  1. `[PROVEN]` (`Exp 004`, `src/codegen.hpp`) **Auto-Generated Single-Pass Row-Major & FP32→FP16 Bridges:** `wb_rm_to_wb_<alg>_{f16,f32}`, `wb_wb_to_rm_<alg>_f32`, `wb_wbpack_<alg>_f32_to_f16`, plus generic `wb_rm_to_soa_*` / `wb_soa_to_rm_*` (`8/8 PASS`, `≤ 6.53e-07` FP32 / `≤ 3.51e-04` FP16).
+  2. `[PROVEN]` (`Exp 004`) **Persistent Wedderburn-Space (`wb_space`) & `alpha/beta` Batched GEMMs:** Flips `Cl(3,0)` to **`1.30×` (`D=1344`), `1.45×` (`1344→2688`), and `1.83×` (`D=2688`) faster** than Dense M4 FP16 with `8×` fewer weights.
+  3. `[PROVEN]` (`Exp 004`) **Zero-Sync, Zero-Transpose On-GPU Metal 4 & NEON `C4-POLAR` `PolarNS5`:** `16/16 PASS` (`≤ 6.28e-07` GPU FP32/NEON, `≤ 1.71e-03` GPU FP16); **`33.5×–48.3×` faster than CPU NEON** and **`2.66×–25.31×` faster than Dense Metal 4 `PolarNS5`** (`Cl(3,0) D=1344`: `0.395 ms` vs `19.06 ms` CPU / `3.777 ms` Dense).
+  4. `[PROVEN]` (`Exp 004`) Exported **`exports/cirnomars_v0.3/`** with SHA-256 `MANIFEST.md` and clean drop-in swap guide.
+
+## Phase 3B — `CirnoMars` Neural Training Integration (`Exp 020`: Algebraic Spinor Projections) (`[IN PROGRESS in MARS]`)
 - **Goal:** Export clean standalone `generated/` headers & `.metal` shaders into `CirnoMars` and run controlled ablations replacing dense real projections (`W_q, W_k, W_v, W_gl_out, P_mid, W_up, W_dn, Q_out`) with **Quaternion $\mathbb{H}$ (`4×` smaller)** and **Clifford $\mathrm{Cl}(3,0)$ (`8×` smaller)** projections (including $\mathrm{Cl}(3,0)$ acting on minimal left spinor ideals $\mathbb{C}^2$).
 - **Falsification Gate:** At matched `16.40 MiB` INT8 L2/SLC & ANE SRAM footprint (or matched effective width `D`), algebraic projections strictly improve BPC-per-byte and/or step throughput on `V3_spinD1_haar` without breaking `Lyap_L < 0`, $S^{11}$ unitarity, or `INT8` quantization stability.
 

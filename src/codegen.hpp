@@ -74,8 +74,12 @@ inline std::string fmt_f(double v) {
   if (std::abs(v - 0.5) < 1e-12) return "0.5f";
   if (std::abs(v + 0.5) < 1e-12) return "-0.5f";
   std::ostringstream oss;
-  oss << std::setprecision(9) << v << "f";
-  return oss.str();
+  oss << std::setprecision(9) << v;
+  std::string s = oss.str();
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s + "f";
 }
 
 inline std::string fmt_d(double v) {
@@ -343,7 +347,24 @@ inline void emit_m4_batch_gemm_kernels(std::ostringstream& out) {
         << "  auto sA = " << (v.ta ? "tA.slice(row0, 0)" : "tA.slice(0, row0)") << ";\n"
         << "  auto sB = " << (v.tb ? "tB.slice(0, col0)" : "tB.slice(col0, 0)") << ";\n"
         << "  auto sQ = tQ.slice(col0, row0);\n"
-        << "  op.run(sA, sB, sQ);\n"
+        << "  if (p.beta == 0.0f && p.alpha == 1.0f) {\n"
+        << "    op.run(sA, sB, sQ);\n"
+        << "  } else {\n"
+        << "    auto c_acc = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();\n"
+        << "    op.run(sA, sB, c_acc);\n"
+        << "    if (p.beta == 0.0f) {\n"
+        << "      #pragma clang loop unroll(full)\n"
+        << "      for (uint16_t i = 0; i < c_acc.get_capacity(); ++i)\n"
+        << "        if (c_acc.is_valid_element(i)) c_acc[i] *= p.alpha;\n"
+        << "    } else {\n"
+        << "      auto c_old = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();\n"
+        << "      c_old.load(sQ);\n"
+        << "      #pragma clang loop unroll(full)\n"
+        << "      for (uint16_t i = 0; i < c_acc.get_capacity(); ++i)\n"
+        << "        if (c_acc.is_valid_element(i)) c_acc[i] = p.alpha * c_acc[i] + p.beta * c_old[i];\n"
+        << "    }\n"
+        << "    c_acc.store(sQ);\n"
+        << "  }\n"
         << "}\n\n";
   }
 }
@@ -416,33 +437,88 @@ inline void emit_sg_batch_gemm_kernels(std::ostringstream& out) {
         << "    int idx = tid + step * 128;\n"
         << "    int r = idx >> 5, c = idx & 31;\n"
         << "    int gr = row0 + r, gc = col0 + c;\n"
-        << "    if (gr < M && gc < N) Cp[ulong(gr) * ulong(N) + ulong(gc)] = sC[r][c];\n"
+        << "    if (gr < M && gc < N) {\n"
+        << "      ulong off = ulong(gr) * ulong(N) + ulong(gc);\n"
+        << "      float v = sC[r][c];\n"
+        << "      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);\n"
+        << "    }\n"
         << "  }\n"
         << "}\n\n";
   }
 }
 
-// Emit general orthogonal Wedderburn PACK kernel: X[d, R, C] -> X_pack (exact 1:1 size d*R*C!)
-// For each element (r, c), computes y = F * x in registers and scatters into each block's
-// contiguous (n*R) x (n*C) division-algebra planes, using coalesced half2/float2 stores for n=2 blocks.
-inline void emit_wedderburn_pack_kernel(std::ostringstream& out,
-                                        const std::string& fn_name,
-                                        const std::string& io_type,
-                                        const WedderburnDecomposition& dec) {
+enum class PackLayout { SoA, RM_Split, AoS_Interleaved };
+
+// Emit generalized orthogonal Wedderburn PACK kernel (exact 1:1 size d*R*C!):
+// Supports:
+//   - SoA [d, R, C] -> Wedderburn-packed (half->half, float->float, OR single-pass float->half!)
+//   - RM_Split [R, d*C] -> Wedderburn-packed (block-concatenated per row, exact Exp 020 layout)
+//   - AoS_Interleaved [R, C, d] -> Wedderburn-packed (native interleaved spinor S^3/SU(2) [BT, H, 4] layout!)
+//   - PolarNS5 Phi-scaled pack: SoA [d, R, C] -> (alpha_lambda / (sqrt(d * sum_sq) + eps)) * (F * X)
+// Works uniformly for BOTH direct leaves (C, H where F=I, n=1) AND packed Wedderburn (Cl(3,0), R[D4], scrambled)!
+inline void emit_wedderburn_pack_kernel_ex(std::ostringstream& out,
+                                           const std::string& fn_name,
+                                           const std::string& src_type,
+                                           const std::string& dst_type,
+                                           const WedderburnDecomposition& dec,
+                                           PackLayout layout,
+                                           bool polar_phi_scale) {
   const int d = dec.dim;
-  const std::string vec2_type = io_type + "2";
+  const std::string vec2_type = dst_type + "2";
+  const bool is_bridge = (layout != PackLayout::SoA);
+  Mat M_pack = dec.F;
+  if (polar_phi_scale) {
+    for (const auto& blk : dec.blocks)
+      for (int row = blk.f_offset; row < blk.f_offset + blk.param_dim; ++row)
+        for (int i = 0; i < d; ++i) M_pack(row, i) *= blk.scale_alpha;
+  }
+
   out << "kernel void " << fn_name << "(\n"
-      << "    device const " << io_type << "* src [[buffer(0)]],\n"
-      << "    device " << io_type << "* dst [[buffer(1)]],\n"
-      << "    constant uint2& dims [[buffer(2)]],  // (rows, cols)\n"
-      << "    uint2 gid [[thread_position_in_grid]]) {\n"
-      << "  const uint R = dims.x, C = dims.y;\n"
-      << "  const uint r = gid.y, c = gid.x;\n"
-      << "  if (r >= R || c >= C) return;\n"
-      << "  const ulong plane = ulong(R) * ulong(C);\n"
-      << "  const ulong pos = ulong(r) * ulong(C) + ulong(c);\n";
-  for (int i = 0; i < d; ++i) {
-    out << "  const float x" << i << " = float(src[" << i << "UL * plane + pos]);\n";
+      << "    device const " << src_type << "* src [[buffer(0)]],\n"
+      << "    device " << dst_type << "* dst [[buffer(1)]],\n";
+  if (polar_phi_scale) {
+    out << "    device const float* sum_sq_buf [[buffer(2)]],\n"
+        << "    constant WbPolarPackParams& p [[buffer(3)]],\n"
+        << "    uint2 gid [[thread_position_in_grid]]) {\n"
+        << "  const uint R = p.R, C = p.C;\n"
+        << "  const uint r = gid.y, c = gid.x;\n"
+        << "  if (r >= R || c >= C) return;\n"
+        << "  const float fnorm = sqrt(" << fmt_f(double(d)) << " * max(sum_sq_buf[0], 0.0f));\n"
+        << "  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));\n";
+  } else if (is_bridge) {
+    out << "    constant WbBridgeParams& p [[buffer(2)]],\n"
+        << "    uint2 gid [[thread_position_in_grid]]) {\n"
+        << "  const uint R = p.M, C = p.K_a;\n"
+        << "  const uint r = gid.y, c = gid.x;\n"
+        << "  if (r >= R || c >= C) return;\n";
+  } else {
+    out << "    constant uint2& dims [[buffer(2)]],  // (rows, cols)\n"
+        << "    uint2 gid [[thread_position_in_grid]]) {\n"
+        << "  const uint R = dims.x, C = dims.y;\n"
+        << "  const uint r = gid.y, c = gid.x;\n"
+        << "  if (r >= R || c >= C) return;\n";
+  }
+  out << "  const ulong plane = ulong(R) * ulong(C);\n";
+  bool has_n1 = false;
+  for (const auto& blk : dec.blocks) if (blk.mat_n == 1) has_n1 = true;
+  if (!is_bridge || has_n1 || layout == PackLayout::AoS_Interleaved) {
+    out << "  const ulong pos = ulong(r) * ulong(C) + ulong(c);\n";
+  }
+  if (layout == PackLayout::RM_Split) {
+    out << "  const ulong rm_base = ulong(r) * (ulong(C) * " << d << "UL) + ulong(c);\n";
+    for (int i = 0; i < d; ++i) {
+      out << "  const float x" << i << " = float(src[rm_base + " << i << "UL * ulong(C)]);\n";
+    }
+  } else if (layout == PackLayout::AoS_Interleaved) {
+    out << "  const ulong aos_base = pos * " << d << "UL;\n";
+    for (int i = 0; i < d; ++i) {
+      out << "  const float x" << i << " = float(src[aos_base + " << i << "UL]);\n";
+    }
+  } else {
+    for (int i = 0; i < d; ++i) {
+      out << "  const float x" << i << " = " << (polar_phi_scale ? "inv_f * " : "")
+          << "float(src[" << i << "UL * plane + pos]);\n";
+    }
   }
   for (const auto& blk : dec.blocks) {
     const int n = blk.mat_n;
@@ -450,28 +526,27 @@ inline void emit_wedderburn_pack_kernel(std::ostringstream& out,
     for (int comp = 0; comp < blk.delta; ++comp) {
       if (n == 1) {
         int row = blk.f_offset + comp;
-        std::string expr = emit_lincomb_expr(dec.F, row, d, "x", "");
-        out << "  dst[" << row << "UL * plane + pos] = " << io_type << "(" << expr << ");\n";
+        std::string expr = emit_lincomb_expr(M_pack, row, d, "x", "");
+        out << "  dst[" << row << "UL * plane + pos] = " << dst_type << "(" << expr << ");\n";
       } else if (n == 2 && (blk.f_offset % 2 == 0)) {
-        // Coalesced 2-element vector store along column axis (offset is always even -> 2-element aligned)
         for (int p = 0; p < 2; ++p) {
           int r0 = blk.f_offset + comp * 4 + p * 2 + 0;
           int r1 = blk.f_offset + comp * 4 + p * 2 + 1;
-          std::string e0 = emit_lincomb_expr(dec.F, r0, d, "x", "");
-          std::string e1 = emit_lincomb_expr(dec.F, r1, d, "x", "");
+          std::string e0 = emit_lincomb_expr(M_pack, r0, d, "x", "");
+          std::string e1 = emit_lincomb_expr(M_pack, r1, d, "x", "");
           out << "  ((device " << vec2_type << "*)(dst + " << (blk.f_offset + comp * 4)
               << "UL * plane + (ulong(r) * 2UL + " << p << "UL) * (ulong(C) * 2UL)))[c] = "
-              << vec2_type << "(" << io_type << "(" << e0 << "), " << io_type << "(" << e1 << "));\n";
+              << vec2_type << "(" << dst_type << "(" << e0 << "), " << dst_type << "(" << e1 << "));\n";
         }
       } else {
         for (int p = 0; p < n; ++p) {
           for (int q = 0; q < n; ++q) {
             int row = blk.f_offset + comp * n2 + p * n + q;
-            std::string expr = emit_lincomb_expr(dec.F, row, d, "x", "");
+            std::string expr = emit_lincomb_expr(M_pack, row, d, "x", "");
             out << "  dst[" << (blk.f_offset + comp * n2) << "UL * plane + "
                 << "(ulong(r) * " << n << "UL + " << p << "UL) * (ulong(C) * " << n
                 << "UL) + (ulong(c) * " << n << "UL + " << q << "UL)] = "
-                << io_type << "(" << expr << ");\n";
+                << dst_type << "(" << expr << ");\n";
           }
         }
       }
@@ -480,33 +555,45 @@ inline void emit_wedderburn_pack_kernel(std::ostringstream& out,
   out << "}\n\n";
 }
 
-// Emit general orthogonal Wedderburn UNPACK kernel: C_pack (FP32) -> C[d, R, C] (FP32)
-// Gathers each block's (n*R) x (n*C) planes (coalesced float2 loads for n=2), multiplies by exact
-// block scale alpha_lambda, applies orthogonal inverse F^T, and stores alpha * val + beta * C_old!
-inline void emit_wedderburn_unpack_kernel(std::ostringstream& out,
-                                          const std::string& fn_name,
-                                          const WedderburnDecomposition& dec) {
+// Emit generalized orthogonal Wedderburn UNPACK kernel:
+//   - SoA unpack (GEMM output: M_out = F^T * diag(alpha_lambda), alpha/beta)
+//   - RM_Split unpack (single-pass fused bridge to [M, d*N_a], alpha/beta)
+//   - AoS_Interleaved unpack (single-pass fused bridge to [M, N_a, d], alpha/beta)
+//   - PolarNS5 Phi^-1 unpack (M_out = F^T * diag(1 / alpha_lambda), overwrite)
+inline void emit_wedderburn_unpack_kernel_ex(std::ostringstream& out,
+                                             const std::string& fn_name,
+                                             const WedderburnDecomposition& dec,
+                                             PackLayout layout,
+                                             bool polar_phi_inv) {
   const int d = dec.dim;
-  // Pre-scale columns of F^T by alpha_lambda: M_out(i, row) = F(row, i) * alpha(row)
+  const bool is_bridge = (layout != PackLayout::SoA);
   Mat M_out(d, d, 0.0);
   for (const auto& blk : dec.blocks) {
-    for (int row = blk.f_offset; row < blk.f_offset + blk.param_dim; ++row) {
-      for (int i = 0; i < d; ++i) {
-        M_out(i, row) = dec.F(row, i) * blk.scale_alpha;
-      }
-    }
+    const double sc = polar_phi_inv ? (1.0 / blk.scale_alpha) : blk.scale_alpha;
+    for (int row = blk.f_offset; row < blk.f_offset + blk.param_dim; ++row)
+      for (int i = 0; i < d; ++i) M_out(i, row) = dec.F(row, i) * sc;
   }
 
   out << "kernel void " << fn_name << "(\n"
       << "    device const float* src [[buffer(0)]],\n"
-      << "    device float* dst [[buffer(1)]],\n"
-      << "    constant WbGemmParams& p [[buffer(2)]],  // M=rows, N=cols, alpha, beta\n"
-      << "    uint2 gid [[thread_position_in_grid]]) {\n"
-      << "  const uint R = p.M, C = p.N;\n"
-      << "  const uint r = gid.y, c = gid.x;\n"
+      << "    device float* dst [[buffer(1)]],\n";
+  if (is_bridge) {
+    out << "    constant WbBridgeParams& p [[buffer(2)]],\n"
+        << "    uint2 gid [[thread_position_in_grid]]) {\n"
+        << "  const uint R = p.M, C = p.K_a;\n";
+  } else {
+    out << "    constant WbGemmParams& p [[buffer(2)]],  // M=rows, N=cols, alpha, beta\n"
+        << "    uint2 gid [[thread_position_in_grid]]) {\n"
+        << "  const uint R = p.M, C = p.N;\n";
+  }
+  out << "  const uint r = gid.y, c = gid.x;\n"
       << "  if (r >= R || c >= C) return;\n"
-      << "  const ulong plane = ulong(R) * ulong(C);\n"
-      << "  const ulong pos = ulong(r) * ulong(C) + ulong(c);\n";
+      << "  const ulong plane = ulong(R) * ulong(C);\n";
+  bool has_n1_u = false;
+  for (const auto& blk : dec.blocks) if (blk.mat_n == 1) has_n1_u = true;
+  if (!is_bridge || has_n1_u || layout == PackLayout::AoS_Interleaved) {
+    out << "  const ulong pos = ulong(r) * ulong(C) + ulong(c);\n";
+  }
   for (const auto& blk : dec.blocks) {
     const int n = blk.mat_n;
     const int n2 = n * n;
@@ -534,13 +621,28 @@ inline void emit_wedderburn_unpack_kernel(std::ostringstream& out,
       }
     }
   }
+  if (layout == PackLayout::RM_Split) {
+    out << "  const ulong rm_base = ulong(r) * (ulong(C) * " << d << "UL) + ulong(c);\n";
+  } else if (layout == PackLayout::AoS_Interleaved) {
+    out << "  const ulong aos_base = pos * " << d << "UL;\n";
+  }
   for (int i = 0; i < d; ++i) {
     std::string expr = emit_lincomb_expr(M_out, i, d, "y", "");
-    out << "  {\n"
-        << "    const ulong off = " << i << "UL * plane + pos;\n"
-        << "    const float v = " << expr << ";\n"
-        << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);\n"
-        << "  }\n";
+    out << "  {\n";
+    if (layout == PackLayout::RM_Split) {
+      out << "    const ulong off = rm_base + " << i << "UL * ulong(C);\n";
+    } else if (layout == PackLayout::AoS_Interleaved) {
+      out << "    const ulong off = aos_base + " << i << "UL;\n";
+    } else {
+      out << "    const ulong off = " << i << "UL * plane + pos;\n";
+    }
+    out << "    const float v = " << expr << ";\n";
+    if (polar_phi_inv) {
+      out << "    dst[off] = v;\n";
+    } else {
+      out << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);\n";
+    }
+    out << "  }\n";
   }
   out << "}\n\n";
 }
@@ -644,39 +746,51 @@ inline void emit_sg_fp16_stable_kernel(std::ostringstream& out,
 }  // namespace codegen_detail
 
 // ============================================================================
-// 1. Emit wedderburn_abi.h (Shared C++20 / MSL Contract v0.2)
+// 1. Emit wedderburn_abi.h (Shared C++20 / MSL Contract v0.3)
 // ============================================================================
 inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targets) {
   std::ostringstream out;
   out << "#pragma once\n"
       << "// ============================================================================\n"
       << "// wedderburn-gemm — Generated Shared C++20 / MSL ABI (AUTO-GENERATED)\n"
-      << "// Contract Version: v0.2 (All 4 Algebras: C, H, Cl(3,0), R[D4])\n"
+      << "// Contract Version: v0.3 (All 4 Algebras + Fused RM Bridges + GPU C4-POLAR)\n"
       << "// Memory Layout (C3): Component-Major SoA Planes [n][R * C]\n"
       << "// ============================================================================\n\n"
-      << "#define WB_CONTRACT_VERSION \"v0.2\"\n"
+      << "#define WB_CONTRACT_VERSION \"v0.3\"\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
       << "#define WB_SG_BM 32\n"
       << "#define WB_SG_BN 32\n\n"
       << "#if defined(__METAL_VERSION__)\n"
       << "#include <metal_stdlib>\n"
-      << "struct WbGemmParams {\n"
-      << "  uint32_t M;\n"
-      << "  uint32_t N;\n"
-      << "  uint32_t K;\n"
-      << "  float    alpha;\n"
-      << "  float    beta;\n"
-      << "};\n"
       << "#else\n"
       << "#include <cstdint>\n"
+      << "#endif\n\n"
       << "struct WbGemmParams {\n"
       << "  uint32_t M;\n"
       << "  uint32_t N;\n"
       << "  uint32_t K;\n"
       << "  float    alpha;\n"
       << "  float    beta;\n"
-      << "};\n"
+      << "};\n\n"
+      << "struct WbBridgeParams {\n"
+      << "  uint32_t M;      // rows (e.g. BT)\n"
+      << "  uint32_t K_a;    // cols in algebra elements (D / d)\n"
+      << "  uint32_t n;      // algebra dimension d (2, 4, 8, ...)\n"
+      << "  float    alpha;\n"
+      << "  float    beta;\n"
+      << "};\n\n"
+      << "struct WbAxpbyParams {\n"
+      << "  uint32_t count;\n"
+      << "  float    a;\n"
+      << "  float    b;\n"
+      << "};\n\n"
+      << "struct WbPolarPackParams {\n"
+      << "  uint32_t R;\n"
+      << "  uint32_t C;\n"
+      << "  float    eps_ns;\n"
+      << "};\n\n"
+      << "#if !defined(__METAL_VERSION__)\n"
       << "inline uint32_t wb_ceil_div(uint32_t a, uint32_t b) { return (a + b - 1U) / b; }\n\n"
       << "// Compiler-generated Wedderburn block-schedule descriptors for generic host dispatch\n"
       << "enum class WbDivType : uint8_t { R = 1, C = 2, H = 4 };\n"
@@ -713,7 +827,51 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
     }
     out << "}},\n";
   }
-  out << "};\n#endif\n";
+  out << "};\n\n"
+      << "// ============================================================================\n"
+      << "// Inline Dispatch-Grid & Threadgroup Helpers (Prevents tile/simdgroup bugs!)\n"
+      << "// Contract v0.3 Wishlist #2: ALL wb_gemm_*_fp32, wb_gemm_*_m4_fp16, and\n"
+      << "// wb_batch_gemm_* kernels use Metal 4 matmul2d<execution_simdgroups<4>>\n"
+      << "// (64x64 tile, STRICTLY 128x1x1 threads = 4 simdgroups)!\n"
+      << "// ============================================================================\n"
+      << "struct WbDim3 { uint32_t x, y, z; };\n"
+      << "struct WbDispatchSpec {\n"
+      << "  WbDim3 grid;           // threadgroupsPerGrid (false) OR threadsPerGrid (true)\n"
+      << "  WbDim3 tg;             // threadsPerThreadgroup\n"
+      << "  bool   is_thread_grid; // false => dispatchThreadgroups, true => dispatchThreads\n"
+      << "};\n\n"
+      << "inline WbDispatchSpec wb_dispatch_m4(uint32_t M, uint32_t N, uint32_t z_slices) {\n"
+      << "  return {{wb_ceil_div(N, WB_M4_BN), wb_ceil_div(M, WB_M4_BM), z_slices}, {128U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_sg(uint32_t M, uint32_t N, uint32_t z_slices) {\n"
+      << "  return {{wb_ceil_div(N, WB_SG_BN), wb_ceil_div(M, WB_SG_BM), z_slices}, {128U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_group_m4(const WbAlgDesc& alg, uint32_t g, uint32_t M_a, uint32_t N_a) {\n"
+      << "  const auto& grp = alg.groups[g];\n"
+      << "  const uint32_t z = (grp.div_type == WbDivType::R) ? grp.batch_count : uint32_t(grp.div_type);\n"
+      << "  return wb_dispatch_m4(M_a * grp.mat_n, N_a * grp.mat_n, z);\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_group_sg(const WbAlgDesc& alg, uint32_t g, uint32_t M_a, uint32_t N_a) {\n"
+      << "  const auto& grp = alg.groups[g];\n"
+      << "  const uint32_t z = (grp.div_type == WbDivType::R) ? grp.batch_count : uint32_t(grp.div_type);\n"
+      << "  return wb_dispatch_sg(M_a * grp.mat_n, N_a * grp.mat_n, z);\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_2d(uint32_t cols, uint32_t rows) {\n"
+      << "  return {{cols, rows, 1U}, {32U, 8U, 1U}, true};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_1d(uint32_t count) {\n"
+      << "  return {{count, 1U, 1U}, {256U, 1U, 1U}, true};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_sum_sq_part(uint32_t count) {\n"
+      << "  uint32_t n_part = wb_ceil_div(count, 256U);\n"
+      << "  if (n_part > 256U) n_part = 256U;\n"
+      << "  if (n_part == 0U) n_part = 1U;\n"
+      << "  return {{n_part, 1U, 1U}, {256U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_sum_sq_final() {\n"
+      << "  return {{1U, 1U, 1U}, {256U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "#endif\n";
   return out.str();
 }
 
@@ -729,6 +887,7 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
       << "// ============================================================================\n\n"
       << "#include \"wedderburn_abi.h\"\n"
       << "#include <algorithm>\n"
+      << "#include <cmath>\n"
       << "#include <cstddef>\n"
       << "#include <cstdint>\n"
       << "#include <cstring>\n"
@@ -1035,6 +1194,39 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
       emit_leaf_neon_op("fwd", false, false, mp.U, mp.V, mp.W);
       emit_leaf_neon_op("bwd_dA", false, true, mp.W, mp.V, mp.U);
       emit_leaf_neon_op("bwd_dB", true, false, mp.U, mp.W, mp.V);
+
+      // Exact C4-POLAR Multi-Core NEON PolarNS5 for direct division leaf (zero transpose!)
+      out << "inline void wb_polar_ns5_" << s << "_f32(const float* B_in, float* U_out, size_t Ka, size_t Na, float eps_ns = 1e-7f) {\n"
+          << "  constexpr float kA = 3.4445f, kB = -4.7750f, kC = 2.0315f;\n"
+          << "  const size_t total = size_t(" << d << ") * Ka * Na;\n"
+          << "  double sum_sq = 0.0;\n"
+          << "  for (size_t i = 0; i < total; ++i) sum_sq += double(B_in[i]) * double(B_in[i]);\n"
+          << "  const double fnorm = std::sqrt(double(" << d << ") * sum_sq);\n"
+          << "  if (fnorm < double(eps_ns)) { std::memset(U_out, 0, total * sizeof(float)); return; }\n"
+          << "  const float inv_f = float(1.0 / (fnorm + double(eps_ns)));\n"
+          << "  std::vector<float> X(total), X_next(total);\n"
+          << "  for (size_t i = 0; i < total; ++i) X[i] = B_in[i] * inv_f;\n"
+          << "  const size_t r = std::min(Ka, Na);\n"
+          << "  const size_t rr = size_t(" << d << ") * r * r;\n"
+          << "  std::vector<float> A(rr), A2(rr), M(rr);\n"
+          << "  for (int it = 0; it < 5; ++it) {\n"
+          << "    if (Ka <= Na) {\n"
+          << "      wb_gemm_bwd_dA_" << s << "_neon(X.data(), X.data(), A.data(), {uint32_t(Ka), uint32_t(Ka), uint32_t(Na), 1.0f, 0.0f});\n"
+          << "      wb_gemm_fwd_" << s << "_neon(A.data(), A.data(), A2.data(), {uint32_t(Ka), uint32_t(Ka), uint32_t(Ka), 1.0f, 0.0f});\n"
+          << "      for (size_t i = 0; i < rr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+          << "      X_next = X;\n"
+          << "      wb_gemm_fwd_" << s << "_neon(M.data(), X.data(), X_next.data(), {uint32_t(Ka), uint32_t(Na), uint32_t(Ka), 1.0f, kA});\n"
+          << "    } else {\n"
+          << "      wb_gemm_bwd_dB_" << s << "_neon(X.data(), X.data(), A.data(), {uint32_t(Na), uint32_t(Na), uint32_t(Ka), 1.0f, 0.0f});\n"
+          << "      wb_gemm_fwd_" << s << "_neon(A.data(), A.data(), A2.data(), {uint32_t(Na), uint32_t(Na), uint32_t(Na), 1.0f, 0.0f});\n"
+          << "      for (size_t i = 0; i < rr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+          << "      X_next = X;\n"
+          << "      wb_gemm_fwd_" << s << "_neon(X.data(), M.data(), X_next.data(), {uint32_t(Ka), uint32_t(Na), uint32_t(Na), 1.0f, kA});\n"
+          << "    }\n"
+          << "    X.swap(X_next);\n"
+          << "  }\n"
+          << "  std::memcpy(U_out, X.data(), total * sizeof(float));\n"
+          << "}\n\n";
     } else {
       // General Packed Block-Wedderburn Multi-Core NEON GEMM (fwd, bwd_dA, bwd_dB)
       // Works for Cl(3,0) ~= M_2(C), R[D4] ~= R^4 + M_2(R), or ANY Maehara-Murota algebra!
@@ -1122,6 +1314,120 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
       emit_packed_neon_op("fwd", false, false);
       emit_packed_neon_op("bwd_dA", false, true);
       emit_packed_neon_op("bwd_dB", true, false);
+
+      // Exact C4-POLAR Multi-Core NEON PolarNS5 in Wedderburn Phi-blocks (4x-42.7x fewer FLOPs!)
+      Mat M_phi = t.dec.F;
+      Mat M_phi_inv(d, d, 0.0);
+      for (const auto& blk : t.dec.blocks) {
+        for (int row = blk.f_offset; row < blk.f_offset + blk.param_dim; ++row) {
+          for (int i = 0; i < d; ++i) {
+            M_phi(row, i) *= blk.scale_alpha;
+            M_phi_inv(i, row) = t.dec.F(row, i) / blk.scale_alpha;
+          }
+        }
+      }
+      out << "inline void wb_polar_ns5_" << s << "_f32(const float* B_in, float* U_out, size_t Ka, size_t Na, float eps_ns = 1e-7f) {\n"
+          << "  constexpr float kA = 3.4445f, kB = -4.7750f, kC = 2.0315f;\n"
+          << "  const size_t plane = Ka * Na, total = size_t(" << d << ") * plane;\n"
+          << "  double sum_sq = 0.0;\n"
+          << "  for (size_t i = 0; i < total; ++i) sum_sq += double(B_in[i]) * double(B_in[i]);\n"
+          << "  const double fnorm = std::sqrt(double(" << d << ") * sum_sq);\n"
+          << "  if (fnorm < double(eps_ns)) { std::memset(U_out, 0, total * sizeof(float)); return; }\n"
+          << "  const float inv_f = float(1.0 / (fnorm + double(eps_ns)));\n"
+          << "  std::vector<float> Xp(total, 0.0f);\n"
+          << "  for (size_t r = 0; r < Ka; ++r) {\n"
+          << "    for (size_t c = 0; c < Na; ++c) {\n"
+          << "      const size_t pos = r * Na + c;\n";
+      for (int i = 0; i < d; ++i)
+        out << "      const float x" << i << " = inv_f * B_in[" << i << " * plane + pos];\n";
+      for (const auto& blk : t.dec.blocks) {
+        const int n = blk.mat_n, n2 = n * n;
+        for (int comp = 0; comp < blk.delta; ++comp)
+          for (int p = 0; p < n; ++p)
+            for (int q = 0; q < n; ++q) {
+              int row = blk.f_offset + comp * n2 + p * n + q;
+              std::string expr = codegen_detail::emit_lincomb_expr(M_phi, row, d, "x", "");
+              if (n == 1)
+                out << "      Xp[" << (blk.f_offset + comp) << " * plane + pos] = " << expr << ";\n";
+              else
+                out << "      Xp[" << (blk.f_offset + comp * n2) << " * plane + (r * " << n << " + " << p << ") * (Na * " << n << ") + (c * " << n << " + " << q << ")] = " << expr << ";\n";
+            }
+      }
+      out << "    }\n  }\n";
+      for (const auto& blk : t.dec.blocks) {
+        const int n = blk.mat_n;
+        const int delta = blk.delta;
+        out << "  {\n"
+            << "    const size_t bK = Ka * " << n << ", bN = Na * " << n << ", br = std::min(bK, bN);\n"
+            << "    const size_t bsz = size_t(" << delta << ") * bK * bN, brr = size_t(" << delta << ") * br * br;\n"
+            << "    float* blkX = Xp.data() + " << blk.f_offset << " * plane;\n"
+            << "    std::vector<float> Xn(bsz), A(brr), A2(brr), M(brr);\n"
+            << "    for (int it = 0; it < 5; ++it) {\n"
+            << "      if (bK <= bN) {\n";
+        if (blk.div_alg == DivAlg::R) {
+          out << "        detail::real_gemm_neon(blkX, blkX, A.data(), bK, bK, bN, false, true, 1.0f, 0.0f);\n"
+              << "        detail::real_gemm_neon(A.data(), A.data(), A2.data(), bK, bK, bK, false, false, 1.0f, 0.0f);\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        detail::real_gemm_neon(M.data(), blkX, Xn.data(), bK, bN, bK, false, false, 1.0f, kA);\n";
+        } else if (blk.div_alg == DivAlg::C) {
+          out << "        wb_gemm_bwd_dA_c_neon(blkX, blkX, A.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "        wb_gemm_fwd_c_neon(A.data(), A.data(), A2.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        wb_gemm_fwd_c_neon(M.data(), blkX, Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bK), 1.0f, kA});\n";
+        } else {
+          out << "        wb_gemm_bwd_dA_h_neon(blkX, blkX, A.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "        wb_gemm_fwd_h_neon(A.data(), A.data(), A2.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        wb_gemm_fwd_h_neon(M.data(), blkX, Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bK), 1.0f, kA});\n";
+        }
+        out << "      } else {\n";
+        if (blk.div_alg == DivAlg::R) {
+          out << "        detail::real_gemm_neon(blkX, blkX, A.data(), bN, bN, bK, true, false, 1.0f, 0.0f);\n"
+              << "        detail::real_gemm_neon(A.data(), A.data(), A2.data(), bN, bN, bN, false, false, 1.0f, 0.0f);\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        detail::real_gemm_neon(blkX, M.data(), Xn.data(), bK, bN, bN, false, false, 1.0f, kA);\n";
+        } else if (blk.div_alg == DivAlg::C) {
+          out << "        wb_gemm_bwd_dB_c_neon(blkX, blkX, A.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "        wb_gemm_fwd_c_neon(A.data(), A.data(), A2.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        wb_gemm_fwd_c_neon(blkX, M.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bN), 1.0f, kA});\n";
+        } else {
+          out << "        wb_gemm_bwd_dB_h_neon(blkX, blkX, A.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "        wb_gemm_fwd_h_neon(A.data(), A.data(), A2.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "        for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "        std::memcpy(Xn.data(), blkX, bsz * sizeof(float));\n"
+              << "        wb_gemm_fwd_h_neon(blkX, M.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bN), 1.0f, kA});\n";
+        }
+        out << "      }\n"
+            << "      std::memcpy(blkX, Xn.data(), bsz * sizeof(float));\n"
+            << "    }\n"
+            << "  }\n";
+      }
+      out << "  for (size_t r = 0; r < Ka; ++r) {\n"
+          << "    for (size_t c = 0; c < Na; ++c) {\n"
+          << "      const size_t pos = r * Na + c;\n";
+      for (const auto& blk : t.dec.blocks) {
+        const int n = blk.mat_n, n2 = n * n;
+        for (int comp = 0; comp < blk.delta; ++comp)
+          for (int a = 0; a < n; ++a)
+            for (int b = 0; b < n; ++b) {
+              int row = blk.f_offset + comp * n2 + a * n + b;
+              if (n == 1)
+                out << "      const float y" << row << " = Xp[" << (blk.f_offset + comp) << " * plane + pos];\n";
+              else
+                out << "      const float y" << row << " = Xp[" << (blk.f_offset + comp * n2) << " * plane + (r * " << n << " + " << a << ") * (Na * " << n << ") + (c * " << n << " + " << b << ")];\n";
+            }
+      }
+      for (int i = 0; i < d; ++i) {
+        std::string expr = codegen_detail::emit_lincomb_expr(M_phi_inv, i, d, "y", "");
+        out << "      U_out[" << i << " * plane + pos] = " << expr << ";\n";
+      }
+      out << "    }\n  }\n}\n\n";
     }
   }
 
@@ -1136,11 +1442,12 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
   std::ostringstream out;
   out << "// ============================================================================\n"
       << "// wedderburn-gemm — Generated Standalone Apple Metal Kernels (MSL 3.1 / 4.0)\n"
-      << "// Contract Version: v0.2 — AUTO-GENERATED for C, H, Cl(3,0), R[D4]\n"
+      << "// Contract Version: v0.3 — AUTO-GENERATED for C, H, Cl(3,0), R[D4]\n"
       << "// Zero external dependencies. Supports:\n"
       << "//   - Direct division leaves (C, H): fp32, fp32_minmul, sg_fp16, m4_fp16, m4_fp16_minmul\n"
-      << "//   - Packed Block-Wedderburn (Cl(3,0) ~= M_2(C), R[D4] ~= R^4 + M_2(R), or any *-alg):\n"
-      << "//     orthogonal F pack/unpack + batched R / C / H leaf GEMMs (fwd, bwd_dA, bwd_dB)\n"
+      << "//   - Packed Block-Wedderburn (Cl(3,0), R[D4], or any *-alg): coalesced pack/unpack\n"
+      << "//   - Auto-generated fused Row-Major <-> Wedderburn & f32->f16 single-pass bridges\n"
+      << "//   - On-GPU C4-POLAR PolarNS5 Phi-pack/unpack, Frobenius norm reduction & axpby\n"
       << "// ============================================================================\n\n"
       << "#include <metal_stdlib>\n"
       << "#include <metal_simdgroup_matrix>\n"
@@ -1161,11 +1468,99 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       << "  float    alpha;\n"
       << "  float    beta;\n"
       << "};\n\n"
+      << "struct WbBridgeParams {\n"
+      << "  uint32_t M;\n"
+      << "  uint32_t K_a;\n"
+      << "  uint32_t n;\n"
+      << "  float    alpha;\n"
+      << "  float    beta;\n"
+      << "};\n\n"
+      << "struct WbAxpbyParams {\n"
+      << "  uint32_t count;\n"
+      << "  float    a;\n"
+      << "  float    b;\n"
+      << "};\n\n"
+      << "struct WbPolarPackParams {\n"
+      << "  uint32_t R;\n"
+      << "  uint32_t C;\n"
+      << "  float    eps_ns;\n"
+      << "};\n\n"
       << "kernel void wb_cast_f32_to_f16(device const float* src [[buffer(0)]],\n"
       << "                               device half* dst [[buffer(1)]],\n"
       << "                               constant uint32_t& count [[buffer(2)]],\n"
       << "                               uint gid [[thread_position_in_grid]]) {\n"
       << "  if (gid < count) dst[gid] = half(src[gid]);\n"
+      << "}\n\n"
+      << "kernel void wb_axpby_f32(device const float* x [[buffer(0)]],\n"
+      << "                         device const float* y [[buffer(1)]],\n"
+      << "                         device float* dst [[buffer(2)]],\n"
+      << "                         constant WbAxpbyParams& p [[buffer(3)]],\n"
+      << "                         uint gid [[thread_position_in_grid]]) {\n"
+      << "  if (gid < p.count) dst[gid] = p.a * x[gid] + p.b * y[gid];\n"
+      << "}\n\n"
+      << "kernel void wb_sum_sq_part_f32(device const float* src [[buffer(0)]],\n"
+      << "                               device float* partials [[buffer(1)]],\n"
+      << "                               constant uint32_t& count [[buffer(2)]],\n"
+      << "                               uint tid [[thread_index_in_threadgroup]],\n"
+      << "                               uint tgid [[threadgroup_position_in_grid]],\n"
+      << "                               uint ntg [[threadgroups_per_grid]]) {\n"
+      << "  threadgroup float smem[256];\n"
+      << "  float acc = 0.0f;\n"
+      << "  const uint stride = ntg * 256u;\n"
+      << "  for (uint i = tgid * 256u + tid; i < count; i += stride) { float v = src[i]; acc += v * v; }\n"
+      << "  smem[tid] = acc;\n"
+      << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      << "  for (uint s = 128u; s > 0u; s >>= 1u) {\n"
+      << "    if (tid < s) smem[tid] += smem[tid + s];\n"
+      << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      << "  }\n"
+      << "  if (tid == 0u) partials[tgid] = smem[0];\n"
+      << "}\n\n"
+      << "kernel void wb_sum_sq_final_f32(device const float* partials [[buffer(0)]],\n"
+      << "                                device float* out_sum_sq [[buffer(1)]],\n"
+      << "                                constant uint32_t& n_part [[buffer(2)]],\n"
+      << "                                uint tid [[thread_index_in_threadgroup]]) {\n"
+      << "  threadgroup float smem[256];\n"
+      << "  float acc = 0.0f;\n"
+      << "  for (uint i = tid; i < n_part; i += 256u) acc += partials[i];\n"
+      << "  smem[tid] = acc;\n"
+      << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      << "  for (uint s = 128u; s > 0u; s >>= 1u) {\n"
+      << "    if (tid < s) smem[tid] += smem[tid + s];\n"
+      << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      << "  }\n"
+      << "  if (tid == 0u) out_sum_sq[0] = smem[0];\n"
+      << "}\n\n"
+      << "kernel void wb_rm_to_soa_f16(device const float* src [[buffer(0)]],\n"
+      << "                             device half* dst [[buffer(1)]],\n"
+      << "                             constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                             uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint col = gid.x, row = gid.y, D = p.n * p.K_a;\n"
+      << "  if (row >= p.M || col >= D) return;\n"
+      << "  const uint c = col / p.K_a, k = col - c * p.K_a;\n"
+      << "  dst[ulong(c) * ulong(p.M) * ulong(p.K_a) + ulong(row) * ulong(p.K_a) + ulong(k)] =\n"
+      << "      half(src[ulong(row) * ulong(D) + ulong(col)]);\n"
+      << "}\n\n"
+      << "kernel void wb_rm_to_soa_f32(device const float* src [[buffer(0)]],\n"
+      << "                             device float* dst [[buffer(1)]],\n"
+      << "                             constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                             uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint col = gid.x, row = gid.y, D = p.n * p.K_a;\n"
+      << "  if (row >= p.M || col >= D) return;\n"
+      << "  const uint c = col / p.K_a, k = col - c * p.K_a;\n"
+      << "  dst[ulong(c) * ulong(p.M) * ulong(p.K_a) + ulong(row) * ulong(p.K_a) + ulong(k)] =\n"
+      << "      src[ulong(row) * ulong(D) + ulong(col)];\n"
+      << "}\n\n"
+      << "kernel void wb_soa_to_rm_f32(device const float* src [[buffer(0)]],\n"
+      << "                             device float* dst [[buffer(1)]],\n"
+      << "                             constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                             uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint col = gid.x, row = gid.y, D = p.n * p.K_a;\n"
+      << "  if (row >= p.M || col >= D) return;\n"
+      << "  const uint c = col / p.K_a, k = col - c * p.K_a;\n"
+      << "  const float v = src[ulong(c) * ulong(p.M) * ulong(p.K_a) + ulong(row) * ulong(p.K_a) + ulong(k)];\n"
+      << "  const ulong out_idx = ulong(row) * ulong(D) + ulong(col);\n"
+      << "  dst[out_idx] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[out_idx]);\n"
       << "}\n\n"
       << "// Portable Metal 3 simdgroup_matrix batched real GEMMs (for R blocks & R[D4])\n";
   codegen_detail::emit_sg_batch_gemm_kernels(out);
@@ -1223,12 +1618,22 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       codegen_detail::emit_m4_recombine_kernel(out, "wb_recombine_U_" + s + "_f32", d, mp.rank, mp.U);
       codegen_detail::emit_m4_recombine_kernel(out, "wb_recombine_V_" + s + "_f32", d, mp.rank, mp.V);
       out << "#endif  // __METAL_VERSION__ >= 400\n\n";
-    } else {
-      // Packed Block-Wedderburn pack & unpack kernels (zero plane expansion, F in O(d)!)
-      codegen_detail::emit_wedderburn_pack_kernel(out, "wb_wbpack_" + s + "_f16", "half", t.dec);
-      codegen_detail::emit_wedderburn_pack_kernel(out, "wb_wbpack_" + s + "_f32", "float", t.dec);
-      codegen_detail::emit_wedderburn_unpack_kernel(out, "wb_wbunpack_" + s + "_f32", t.dec);
     }
+    // Emit uniform single-pass Wedderburn pack/unpack, Row-Major & AoS-Interleaved spinor bridges,
+    // f32->f16 single-pass pack, and C4-POLAR Phi-pack/unpack for EVERY algebra!
+    using PL = codegen_detail::PackLayout;
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_wbpack_" + s + "_f16", "half", "half", t.dec, PL::SoA, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_wbpack_" + s + "_f32", "float", "float", t.dec, PL::SoA, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_wbpack_" + s + "_f32_to_f16", "float", "half", t.dec, PL::SoA, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_rm_to_wb_" + s + "_f16", "float", "half", t.dec, PL::RM_Split, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_rm_to_wb_" + s + "_f32", "float", "float", t.dec, PL::RM_Split, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_aos_to_wb_" + s + "_f16", "float", "half", t.dec, PL::AoS_Interleaved, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_aos_to_wb_" + s + "_f32", "float", "float", t.dec, PL::AoS_Interleaved, false);
+    codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wbunpack_" + s + "_f32", t.dec, PL::SoA, false);
+    codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wb_to_rm_" + s + "_f32", t.dec, PL::RM_Split, false);
+    codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wb_to_aos_" + s + "_f32", t.dec, PL::AoS_Interleaved, false);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_polar_pack_" + s + "_f32", "float", "float", t.dec, PL::SoA, true);
+    codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_polar_unpack_" + s + "_f32", t.dec, PL::SoA, true);
   }
 
   return out.str();

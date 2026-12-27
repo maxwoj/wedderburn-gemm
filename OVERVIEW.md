@@ -1,7 +1,7 @@
 # wedderburn-gemm — Architecture Overview
 
 > **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature
-> **Status:** Stages 0–4 Full 4-Algebra Compiler ($\mathbb{C}, \mathbb{H}, \mathrm{Cl}(3,0), \mathbb{R}[D_4]$ + blind $O(d)$-scrambled GPU proof, FP64 + Multi-Core ARM64 NEON + Apple Metal 3/4, `exports/cirnomars_v0.2/`) & `C4-POLAR` **`[PROVEN]`** (`Exp 001`–`003`); `CirnoMars` Neural Training Ablations (`Exp 020`) **`[HYPOTHESIS]`** (Next: Phase 3)
+> **Status:** Stages 0–4 Full 4-Algebra Compiler + Auto-Generated Row-Major Bridges + On-GPU Metal 4 `C4-POLAR` `PolarNS5` (`exports/cirnomars_v0.3/` on `phase3-v03`) **`[PROVEN]`** (`Exp 001`–`004`); `CirnoMars` Neural Training Ablations (`Exp 020`) in progress in `MARS`
 
 ---
 
