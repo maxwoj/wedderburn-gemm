@@ -1,0 +1,61 @@
+#pragma once
+// ============================================================================
+// wedderburn-gemm — Generated Shared C++20 / MSL ABI (AUTO-GENERATED)
+// Contract Version: v0.2 (All 4 Algebras: C, H, Cl(3,0), R[D4])
+// Memory Layout (C3): Component-Major SoA Planes [n][R * C]
+// ============================================================================
+
+#define WB_CONTRACT_VERSION "v0.2"
+#define WB_M4_BM 64
+#define WB_M4_BN 64
+#define WB_SG_BM 32
+#define WB_SG_BN 32
+
+#if defined(__METAL_VERSION__)
+#include <metal_stdlib>
+struct WbGemmParams {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  float    alpha;
+  float    beta;
+};
+#else
+#include <cstdint>
+struct WbGemmParams {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  float    alpha;
+  float    beta;
+};
+inline uint32_t wb_ceil_div(uint32_t a, uint32_t b) { return (a + b - 1U) / b; }
+
+// Compiler-generated Wedderburn block-schedule descriptors for generic host dispatch
+enum class WbDivType : uint8_t { R = 1, C = 2, H = 4 };
+struct WbBlockGroupDesc {
+  WbDivType div_type;
+  uint32_t  mat_n;
+  uint32_t  f_offset;
+  uint32_t  batch_count;
+};
+struct WbAlgDesc {
+  const char* slug;
+  const char* name;
+  const char* signature;
+  uint32_t    dim;
+  uint32_t    stable_rank;
+  uint32_t    minmul_rank;
+  bool        direct_leaf;
+  uint32_t    num_groups;
+  WbBlockGroupDesc groups[8];
+};
+
+static constexpr uint32_t WB_NUM_ALGEBRAS = 4U;
+static constexpr WbAlgDesc WB_ALGEBRAS[4] = {
+  {"c", "C", "C", 2U, 4U, 3U, true, 1U, {{WbDivType::C, 1U, 0U, 1U}}},
+  {"h", "H", "H", 4U, 16U, 8U, true, 1U, {{WbDivType::H, 1U, 0U, 1U}}},
+  {"cl30", "Cl(3,0)", "M_2(C)", 8U, 32U, 24U, false, 1U, {{WbDivType::C, 2U, 0U, 1U}}},
+  {"d4", "R[D4]", "R + R + R + R + M_2(R)", 8U, 12U, 12U, false, 2U, {{WbDivType::R, 1U, 0U, 4U}, {WbDivType::R, 2U, 4U, 1U}}},
+};
+#endif

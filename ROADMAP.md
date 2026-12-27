@@ -1,37 +1,48 @@
 # wedderburn-gemm — Research & Engineering Roadmap
 
 > **Discipline:** Every phase has concrete falsification gates per [AGENTS.md](./AGENTS.md). No phase is promoted until its verification gates pass with full Hostile Review.
+> **Clean-Room Reproduction North Star:** Independently reproduce and exceed the compiler concept demonstrated in `@ElliotHaisee`'s X post (`status/2137148907125637362`, tracked in [elliothaisee-x-notes.md](./research/notes/elliothaisee-x-notes.md)): a **zero-dependency C++20 general finite-dimensional algebra compiler** that factors arbitrary semisimple $*$-algebras ($\mathbb{C}$, $\mathbb{H}$, $\mathbb{R}[D_4]$, $\mathrm{Cl}(3,0)$, and custom $T_{ijk}$) and emits **verified FP64, multi-core ARM64 NEON, and Apple Metal (`FP32 fma`, `FP32 min_mul`, `simdgroup_matrix FP16`, and Apple M5 Metal 4 `mpp::tensor_ops`) fused GEMM kernels with automatic backward passes**, achieving `1%–4%` DRAM BW and true algebraic FLOP compression (`2×–5.33×`) on Apple Silicon.
 
 ---
 
-## Phase 0 — Algebraic IR, Exact FP64 Oracle & Empirical Roofline (`[HYPOTHESIS]`)
+## Phase 0 — Algebraic IR, Exact FP64 Oracle & Empirical Roofline (`[PROVEN]` — `Exp 001` & `Exp 002`)
 - **Goal:** Establish rock-solid mathematical ground truth and hardware measurement infrastructure in pure zero-dependency C++20.
 - **Deliverables:**
-  1. Structure-constant IR `AlgebraSpec` (`T[d][d][d]`) with built-in definitions for **$\mathbb{C}$ ($d=2$)**, **$\mathbb{H}$ ($d=4$)**, **$\mathbb{R}[D_4]$ ($d=8$)**, and **$\mathrm{Cl}(3,0)$ ($d=8$)** (plus arbitrary custom tables).
-  2. Automated FP64 associativity, $*$-involution closure, and naive $O(d^2)$ reference GEMM + exact analytical adjoint oracle.
-  3. Empirical Apple Silicon Metal roofline probe (peak DRAM GB/s, peak FP32 FMA GFLOP/s, peak `simdgroup_matrix` / Metal 4 `mpp::tensor_ops` TFLOP/s, ridge point `FLOP/B`).
-- **Falsification Gate:** All 4 algebras pass associativity & $*$-closure to `< 1e-14`; FP64 adjoint matches centered finite differences to `< 1e-10`.
+  1. `[PROVEN]` (`Exp 001`) Structure-constant IR `AlgebraSpec` (`T[d][d][d]`, `src/algebra_spec.hpp`) with built-in definitions for **$\mathbb{C}$ ($d=2$)**, **$\mathbb{H}$ ($d=4$)**, **$\mathbb{R}[D_4]$ ($d=8$)**, and **$\mathrm{Cl}(3,0)$ ($d=8$)** (plus arbitrary custom tables and $O(d)$ basis-scrambling tests).
+  2. `[PROVEN]` (`Exp 001`) Automated FP64 associativity (`0.00e+00`), $*$-involution closure (`≤ 3.14e-16`), negative rejection (`Dual`, `BrokenH`), naive $O(d^2)$ reference GEMM + exact analytical adjoint oracle, and `C4-POLAR` exact orthogonal `PolarNS5` block-diagonalization & closure (`< 4.55e-15`).
+  3. `[PROVEN]` (`Exp 002`, `benchmarks/roofline_metal.mm`) Empirical Apple M5 Pro Metal roofline probe (`274.5 GB/s` peak DRAM, `7.45 TFLOP/s` FP32 FMA, `7.80 TFLOP/s` M4 FP32, `30.46 TFLOP/s` M4 FP16→32, `111.0 FLOP/B` ridge, MPS & `cblas_sgemv` baselines).
+- **Falsification Gate:** All 4 algebras pass associativity & $*$-closure to `< 1e-14` (`PASS`); FP64 adjoint matches centered finite differences to `< 1e-10` (`PASS`).
 
 ---
 
-## Phase 1 — Orthogonal Wedderburn–Artin Compiler (`Maehara & Murota 2010/2011`) (`[HYPOTHESIS]`)
+## Phase 1 — Orthogonal Wedderburn–Artin Compiler (`Maehara & Murota 2010/2011`) (`[PROVEN]` — `Exp 001` & `Exp 003`)
 - **Goal:** Automatically factor any real matrix $*$-algebra into $\bigoplus_\lambda M_{n_\lambda}(\mathbb{D}_\lambda)$ via an orthogonal transform $Q \in O(d)$ ($\kappa_2 = 1$) in zero-dependency compile-time FP64 C++20.
 - **Deliverables:**
-  1. Pure C++20 FP64 symmetric Jacobi eigensolver + QR/SVD commutant nullspace solver (zero LAPACK dependency in the compiler core).
-  2. Automatic discovery of $\mathbb{R}[D_4] \cong \mathbb{R}^4 \oplus M_2(\mathbb{R})$ (`64 → 12` real GEMMs) and $\mathrm{Cl}(3,0) \cong M_2(\mathbb{C})$ (`64 → 32` real GEMMs) directly from raw structure constants — with zero hand-coded algebra cases!
-  3. Butterfly canonicalizer snapping orthogonal $Q$ to sparse $\{0, \pm 1\}$ fast transforms when exact sparsity exists.
-  4. Automatic bilinear $(U, V, W)$ cyclic-duality backward pass generator (**Bürgisser–Clausen–Shokrollahi 1997**).
-- **Falsification Gate:** Auto-discovered decompositions match the FP64 naive oracle on `10,000` random products and unaligned `(103×19×99)` forward + backward GEMMs to `< 1e-12` (FP64) with $\|Q^\top Q - I\|_F < 10^{-12}$.
+  1. `[PROVEN]` (`Exp 001`, `src/linalg_fp64.hpp`) Pure C++20 FP64 cyclic Jacobi symmetric eigensolver + thin Householder QR + one-sided Jacobi SVD commutant nullspace solver (zero LAPACK dependency).
+  2. `[PROVEN]` (`Exp 001`, `src/maehara_murota.hpp`) Automatic zero-handcoding discovery of $\mathbb{R}[D_4] \cong \mathbb{R}^4 \oplus M_2(\mathbb{R})$ (`64 → 12` real GEMMs, `0.55 ms`) and $\mathrm{Cl}(3,0) \cong M_2(\mathbb{C})$ (`64 → 32 / 24` real GEMMs, `0.75 ms`) directly from raw structure constants — verified invariant under random $O(d)$ basis scrambling!
+  3. `[PROVEN]` (`Exp 003`, Stage 1.5 sparse butterfly gauge alignment in `src/maehara_murota.hpp`) Automatic orthogonal gauge alignment snapping canonical $\mathbb{C}/\mathbb{H}$ to $F = I$ and $\mathrm{Cl}(3,0)$ to `24/64` nonzeros (`62.5%` sparse).
+  4. `[PROVEN]` (`Exp 001`, `src/bilinear_plan.hpp`) Automatic bilinear $(U, V, W)$ cyclic-duality backward pass generator (**Bürgisser–Clausen–Shokrollahi 1997**) + exact **Howell–Lafon (1975)** 8M quaternion & 3M complex lowering.
+- **Falsification Gate:** Auto-discovered decompositions match the FP64 naive oracle on `10,000` random products (`≤ 7.28e-14`) and unaligned `(103×99×19)` forward + backward GEMMs (`≤ 2.66e-14`) with $\|Q^\top Q - I\|_F \le 3.67\times 10^{-15}$ and $\kappa_2(F) = 1.000000000000$ (`PASS`).
 
 ---
 
-## Phase 2 — Multi-Backend Codegen (ARM64 NEON + Apple Metal `FP32` / `simdgroup_matrix` / Metal 4) (`[HYPOTHESIS]`)
-- **Goal:** Emit verified, fused high-throughput kernels across CPU and Apple Silicon GPU (M5 Pro).
+## Phase 2A — Multi-Backend MVP Codegen ($\mathbb{C}$ & $\mathbb{H}$) & `CirnoMars v0.1` Export (`[PROVEN]` — `Exp 002`)
+- **Goal:** Prove end-to-end Stage 4 codegen across FP64, ARM64 NEON, Apple Metal 3 `sg_fp16`, and Apple M5 Metal 4 `mpp::tensor_ops` for division-algebra leaves ($\mathbb{C}, \mathbb{H}$) and export `exports/cirnomars_v0.1/`.
 - **Deliverables:**
-  1. **Division-algebra leaf lowering:** Precision-gated **4M/1M ($\mathbb{C}$) & 16M ($\mathbb{H}$)** for `FP16 → FP32` (`Higham 1992` stability) vs. **`min_mul` 3M ($\mathbb{C}$) & Howell–Lafon 8M ($\mathbb{H}$)** for `FP32 FMA` / `ARM NEON` / `FP64`.
-  2. **ARM64 NEON multi-core backend** (`fma` + `min_mul`).
-  3. **Apple Metal backend (`generated/wedderburn_gemm.metal`)** emitting IEEE-754 strict `fma`, `min_mul`, `simdgroup_matrix FP16→FP32`, and **Metal 4 `mpp::tensor_ops`** fused forward + automatic backward kernels.
-- **Falsification Gate:** All 4 algebras (`C`, `H`, `R[D4]`, `Cl(3,0)`) pass `10,000` random products (`< 1e-6` FP32, `< 2e-3` FP16), unaligned `(103×19×99)` GEMMs, centered FD backward parity, and achieve compute-bound regime (`< 5%` DRAM BW, `> 75%` ALU on M5 Pro) beating dense real GEMMs of matched output width on bytes moved and effective TFLOP/s.
+  1. `[PROVEN]` (`Exp 002`, `src/codegen.hpp`, `src/wb_compile.cpp`) **Division-algebra leaf lowering:** Precision-gated **4M ($\mathbb{C}$) & 16M ($\mathbb{H}$)** for `FP16 → FP32` (`Higham 1992` verified on M5 Pro GPU: `2,640×–3,500×` skew protection) vs. **`min_mul` 3M ($\mathbb{C}$) & Howell–Lafon 8M ($\mathbb{H}$)** (`1.20×–1.85×` FP32 speedup, up to `10.23 TFLOP/s` effective FP32).
+  2. `[PROVEN]` (`Exp 002`, `exports/cirnomars_v0.1/wedderburn_cpu.h`) **ARM64 NEON + GCD multi-core backend** (`M=1` FP32 & INT8 streaming + chunk GEMM, `< 4.59e-7`).
+  3. `[PROVEN]` (`Exp 002`, `exports/cirnomars_v0.1/wedderburn_kernels.metal`) **Apple Metal 3 & 4 backend** emitting `fp32`, `fp32_minmul`, `sg_fp16`, `m4_fp16` (`29.47 TFLOP/s`, `97% ALU`, `0.3%–2.6%` WtBW), and `m4_fp16_minmul` with automatic cyclic-transpose `bwd_dA` & `bwd_dB` (`0` failures on `C5`).
+- **Falsification Gate:** $\mathbb{C}, \mathbb{H}$ passed all `C5` gates (`< 7.03e-7` FP32, `< 6.37e-4` FP16, unaligned `103×99×19`, dot + GPU FD) and `≤ 2.6%` WtBW (`PASS`).
+
+---
+
+## Phase 2B — Full General-Algebra Compiler Reproduction (`C`, `H`, `R[D4]`, `Cl(3,0)` × All Backends) (`[PROVEN]` — `Exp 003`)
+- **Goal:** Complete the clean-room reproduction of `@ElliotHaisee` (`status/2137148907125637362`) and surpass it on Apple M5 Pro Metal 4 by generalizing Stage 4 codegen from division-algebra leaves to **arbitrary Maehara–Murota Wedderburn–Artin block structures** ($\bigoplus_\lambda M_{n_\lambda}(\mathbb{D}_\lambda)$) with zero hand-coded algebra cases.
+- **Deliverables:**
+  1. `[PROVEN]` (`Exp 003`, `src/codegen.hpp`, `src/wb_compile.cpp`) **General Packed Block-Wedderburn Codegen (`F → ⊕ M_{n_λ}(D_λ) → F^T`):** Automatically emits FP64, **multi-core GCD ARM64 NEON (`fwd`, `bwd_dA`, `bwd_dB`)**, and **Apple Metal (`fp32`, `fp32_minmul`, `sg_fp16`, `m4_fp16`, `m4_fp16_minmul`)** with coalesced `half2`/`float2` `n=2` pack/unpack and `WB_ALGEBRAS` metadata dispatch — verified on `C`, `H`, `Cl(3,0)`, `R[D4]`, AND **blindly $O(d)$-scrambled** `H_rot`, `Cl(3,0)_rot`, `R[D4]_rot` (`tests/test_scrambled_gpu.mm`).
+  2. `[PROVEN]` (`Exp 003`, `src/maehara_murota.hpp`) **Sparse Butterfly Gauge Alignment (Stage 1.5):** `Cl(3,0)` $F$ snapped to `24/64` nonzeros (`62.5%` sparse) and canonical `C`/`H` to $F = I$; `R[D4]` pack/unpack hits `238–243 GB/s` (`87%–88%` peak DRAM).
+  3. `[PROVEN]` (`Exp 003`, `benchmarks/bench_all_algebras.mm`, `make bench-all`) **Unified Reproduction Dashboard & `exports/cirnomars_v0.2/`:** All `30/30` verification gates `PASS` (`0` failures); Apple M5 Pro `1024^3` hits **`47.88 Eff TF/s`** on `Cl(3,0)` (`2.1% WtBW`), **`102.05 Eff TF/s`** on `R[D4]` (`4.5% WtBW`, **`3.35×` HW FP16 peak**), **`33.47 Eff TF/s`** FP32 on `R[D4]` (`4.29×` HW FP32 peak), and **`1,029.9 Eff GFLOP/s`** (`1.03 TF/s`) on multi-core NEON!
+- **Falsification Gate (`Exp 003`):** `30/30` numerical parity gates `PASS` (`0` failures); super-hardware-peak Effective TFLOP/s confirmed on `H` (`34.03`), `Cl(3,0)` (`47.88`), and `R[D4]` (`102.05`) at `2.1%–4.5%` WtBW (`PASS`). *(Honest Hostile-Review finding: standalone `Cl(3,0)` `pack/unpack` adds `~0.45 ms` at `D=1344` FP16 on M5 Pro's `111 FLOP/B` ridge, making `D=2688` `1.13×` faster than dense FP16 while `D=1344` is `0.72×` — to be eliminated in Phase 3 by persistent Wedderburn-packed weights/activations.)*
 
 ---
 

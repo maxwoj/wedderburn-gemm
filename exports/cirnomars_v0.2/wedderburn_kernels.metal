@@ -1,0 +1,2701 @@
+// ============================================================================
+// wedderburn-gemm — Generated Standalone Apple Metal Kernels (MSL 3.1 / 4.0)
+// Contract Version: v0.2 — AUTO-GENERATED for C, H, Cl(3,0), R[D4]
+// Zero external dependencies. Supports:
+//   - Direct division leaves (C, H): fp32, fp32_minmul, sg_fp16, m4_fp16, m4_fp16_minmul
+//   - Packed Block-Wedderburn (Cl(3,0) ~= M_2(C), R[D4] ~= R^4 + M_2(R), or any *-alg):
+//     orthogonal F pack/unpack + batched R / C / H leaf GEMMs (fwd, bwd_dA, bwd_dB)
+// ============================================================================
+
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+using namespace metal;
+
+#define WB_M4_BM 64
+#define WB_M4_BN 64
+#define WB_SG_BM 32
+#define WB_SG_BN 32
+
+struct WbGemmParams {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  float    alpha;
+  float    beta;
+};
+
+kernel void wb_cast_f32_to_f16(device const float* src [[buffer(0)]],
+                               device half* dst [[buffer(1)]],
+                               constant uint32_t& count [[buffer(2)]],
+                               uint gid [[thread_position_in_grid]]) {
+  if (gid < count) dst[gid] = half(src[gid]);
+}
+
+// Portable Metal 3 simdgroup_matrix batched real GEMMs (for R blocks & R[D4])
+kernel void wb_sg_batch_gemm_nn_f16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r_idx = ulong(tgid.z);
+  device const half* Ap = A + r_idx * ulong(M) * ulong(K);
+  device const half* Bp = B + r_idx * ulong(K) * ulong(N);
+  device float* Cp = C + r_idx * ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+      int idx = tid + step * 128;
+      int r = idx >> 5, c = idx & 31;
+      int gr = row0 + r, gk = k0 + c;
+      sA[r][c] = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+      int br = k0 + r, bc = col0 + c;
+      sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int kk = 0; kk < BK; kk += 8) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+      simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+      simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+      simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) Cp[ulong(gr) * ulong(N) + ulong(gc)] = sC[r][c];
+  }
+}
+
+kernel void wb_sg_batch_gemm_nt_f16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r_idx = ulong(tgid.z);
+  device const half* Ap = A + r_idx * ulong(M) * ulong(K);
+  device const half* Bp = B + r_idx * ulong(K) * ulong(N);
+  device float* Cp = C + r_idx * ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+      int idx = tid + step * 128;
+      int r = idx >> 5, c = idx & 31;
+      int gr = row0 + r, gk = k0 + c;
+      sA[r][c] = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+      int br = k0 + r, bc = col0 + c;
+      sB[r][c] = (br < K && bc < N) ? Bp[ulong(bc) * ulong(K) + ulong(br)] : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int kk = 0; kk < BK; kk += 8) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+      simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+      simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+      simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) Cp[ulong(gr) * ulong(N) + ulong(gc)] = sC[r][c];
+  }
+}
+
+kernel void wb_sg_batch_gemm_tn_f16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r_idx = ulong(tgid.z);
+  device const half* Ap = A + r_idx * ulong(M) * ulong(K);
+  device const half* Bp = B + r_idx * ulong(K) * ulong(N);
+  device float* Cp = C + r_idx * ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+      int idx = tid + step * 128;
+      int r = idx >> 5, c = idx & 31;
+      int gr = row0 + r, gk = k0 + c;
+      sA[r][c] = (gr < M && gk < K) ? Ap[ulong(gk) * ulong(M) + ulong(gr)] : half(0.0h);
+      int br = k0 + r, bc = col0 + c;
+      sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int kk = 0; kk < BK; kk += 8) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+      simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+      simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+      simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) Cp[ulong(gr) * ulong(N) + ulong(gc)] = sC[r][c];
+  }
+}
+
+#if __METAL_VERSION__ >= 400
+// Native Metal 4 batched 64x64 real GEMMs (for MIN_MUL and R[D4] R^4 + M_2(R))
+kernel void wb_batch_gemm_nn_f16(
+    device half* A_hat [[buffer(0)]],
+    device half* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(K, M));
+  auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(N, K));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(0, row0);
+  auto sB = tB.slice(col0, 0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+kernel void wb_batch_gemm_nt_f16(
+    device half* A_hat [[buffer(0)]],
+    device half* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(K, M));
+  auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(K, N));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(0, row0);
+  auto sB = tB.slice(0, col0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+kernel void wb_batch_gemm_tn_f16(
+    device half* A_hat [[buffer(0)]],
+    device half* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(M, K));
+  auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(N, K));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(row0, 0);
+  auto sB = tB.slice(col0, 0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+kernel void wb_batch_gemm_nn_f32(
+    device float* A_hat [[buffer(0)]],
+    device float* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(K, M));
+  auto tB = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(N, K));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(0, row0);
+  auto sB = tB.slice(col0, 0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+kernel void wb_batch_gemm_nt_f32(
+    device float* A_hat [[buffer(0)]],
+    device float* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(K, M));
+  auto tB = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(K, N));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(0, row0);
+  auto sB = tB.slice(0, col0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+kernel void wb_batch_gemm_tn_f32(
+    device float* A_hat [[buffer(0)]],
+    device float* B_hat [[buffer(1)]],
+    device float* Q_hat [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong r = ulong(tgid.z);
+  constexpr auto desc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto tA = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      A_hat + r * ulong(M) * ulong(K), dextents<int32_t, 2>(M, K));
+  auto tB = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      B_hat + r * ulong(K) * ulong(N), dextents<int32_t, 2>(N, K));
+  auto tQ = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      Q_hat + r * ulong(M) * ulong(N), dextents<int32_t, 2>(N, M));
+  auto sA = tA.slice(row0, 0);
+  auto sB = tB.slice(col0, 0);
+  auto sQ = tQ.slice(col0, row0);
+  op.run(sA, sB, sQ);
+}
+
+#endif
+
+// ============================================================================
+// Algebra: C (dim=2, sig=C, STABLE=4M, MIN_MUL=3M)
+// ============================================================================
+
+kernel void wb_gemm_fwd_c_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, -1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, 1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+kernel void wb_gemm_bwd_dA_c_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(bc) * ulong(K) + ulong(br)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, -1.0f);
+      run_pair(1, 0, 1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+kernel void wb_gemm_bwd_dB_c_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gk) * ulong(M) + ulong(gr)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      break;
+    case 1:
+      run_pair(1, 0, -1.0f);
+      run_pair(0, 1, 1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+#if __METAL_VERSION__ >= 400
+
+kernel void wb_gemm_fwd_c_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dA_c_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(K, N));
+    return t.slice(0, col0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dB_c_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(M, K));
+    return t.slice(row0, 0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_fwd_c_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dA_c_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(K, N));
+    return t.slice(0, col0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dB_c_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 2) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(M, K));
+    return t.slice(row0, 0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_prep_U_c_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s0);
+  dst[1UL * stride + ulong(gid)] = half(s1);
+  dst[2UL * stride + ulong(gid)] = half(s0 + s1);
+}
+
+kernel void wb_prep_V_c_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s0);
+  dst[1UL * stride + ulong(gid)] = half(s1);
+  dst[2UL * stride + ulong(gid)] = half(s0 + s1);
+}
+
+kernel void wb_prep_W_c_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s0 - s1);
+  dst[1UL * stride + ulong(gid)] = half(-s0 - s1);
+  dst[2UL * stride + ulong(gid)] = half(s1);
+}
+
+kernel void wb_prep_U_c_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s0);
+  dst[1UL * stride + ulong(gid)] = float(s1);
+  dst[2UL * stride + ulong(gid)] = float(s0 + s1);
+}
+
+kernel void wb_prep_V_c_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s0);
+  dst[1UL * stride + ulong(gid)] = float(s1);
+  dst[2UL * stride + ulong(gid)] = float(s0 + s1);
+}
+
+kernel void wb_prep_W_c_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s0 - s1);
+  dst[1UL * stride + ulong(gid)] = float(-s0 - s1);
+  dst[2UL * stride + ulong(gid)] = float(s1);
+}
+
+kernel void wb_recombine_W_c_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q0 - q1;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = -q0 - q1 + q2;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+kernel void wb_recombine_U_c_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q0 + q2;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = q1 + q2;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+kernel void wb_recombine_V_c_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q0 + q2;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = q1 + q2;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+#endif  // __METAL_VERSION__ >= 400
+
+// ============================================================================
+// Algebra: H (dim=4, sig=H, STABLE=16M, MIN_MUL=8M)
+// ============================================================================
+
+kernel void wb_gemm_fwd_h_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, -1.0f);
+      run_pair(2, 2, -1.0f);
+      run_pair(3, 3, -1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, 1.0f);
+      run_pair(2, 3, 1.0f);
+      run_pair(3, 2, -1.0f);
+      break;
+    case 2:
+      run_pair(0, 2, 1.0f);
+      run_pair(1, 3, -1.0f);
+      run_pair(2, 0, 1.0f);
+      run_pair(3, 1, 1.0f);
+      break;
+    case 3:
+      run_pair(0, 3, 1.0f);
+      run_pair(1, 2, 1.0f);
+      run_pair(2, 1, -1.0f);
+      run_pair(3, 0, 1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+kernel void wb_gemm_bwd_dA_h_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gr) * ulong(K) + ulong(gk)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(bc) * ulong(K) + ulong(br)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      run_pair(2, 2, 1.0f);
+      run_pair(3, 3, 1.0f);
+      break;
+    case 1:
+      run_pair(1, 0, 1.0f);
+      run_pair(0, 1, -1.0f);
+      run_pair(3, 2, 1.0f);
+      run_pair(2, 3, -1.0f);
+      break;
+    case 2:
+      run_pair(2, 0, 1.0f);
+      run_pair(3, 1, -1.0f);
+      run_pair(0, 2, -1.0f);
+      run_pair(1, 3, 1.0f);
+      break;
+    case 3:
+      run_pair(3, 0, 1.0f);
+      run_pair(2, 1, 1.0f);
+      run_pair(1, 2, -1.0f);
+      run_pair(0, 3, -1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+kernel void wb_gemm_bwd_dB_h_sg_fp16(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  constexpr int BM = WB_SG_BM, BN = WB_SG_BN, BK = 32;
+  const int row0 = int(tgid.y) * BM;
+  const int col0 = int(tgid.x) * BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+  const int sg_r = int(sg_id >> 1) * 16;
+  const int sg_c = int(sg_id & 1) * 16;
+  const int tid = int(sg_id) * 32 + int(lane);
+
+  threadgroup half sA[BM][BK + 8];
+  threadgroup half sB[BK][BN + 8];
+  simdgroup_float8x8 acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
+
+  auto run_pair = [&](int compA, int compB, float sign_f) {
+    device const half* Ap = A + ulong(compA) * strideA;
+    device const half* Bp = B + ulong(compB) * strideB;
+    const half h_sign = half(sign_f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+      #pragma unroll
+      for (int step = 0; step < 8; ++step) {
+        int idx = tid + step * 128;
+        int r = idx >> 5, c = idx & 31;
+        int gr = row0 + r, gk = k0 + c;
+        half va = (gr < M && gk < K) ? Ap[ulong(gk) * ulong(M) + ulong(gr)] : half(0.0h);
+        sA[r][c] = va * h_sign;
+        int br = k0 + r, bc = col0 + c;
+        sB[r][c] = (br < K && bc < N) ? Bp[ulong(br) * ulong(N) + ulong(bc)] : half(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1;
+        simdgroup_load(a0, &sA[sg_r + 0][kk], BK + 8);
+        simdgroup_load(a1, &sA[sg_r + 8][kk], BK + 8);
+        simdgroup_load(b0, &sB[kk][sg_c + 0], BN + 8);
+        simdgroup_load(b1, &sB[kk][sg_c + 8], BN + 8);
+        simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+        simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+        simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+        simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      run_pair(2, 2, 1.0f);
+      run_pair(3, 3, 1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, -1.0f);
+      run_pair(2, 3, -1.0f);
+      run_pair(3, 2, 1.0f);
+      break;
+    case 2:
+      run_pair(0, 2, 1.0f);
+      run_pair(1, 3, 1.0f);
+      run_pair(2, 0, -1.0f);
+      run_pair(3, 1, -1.0f);
+      break;
+    case 3:
+      run_pair(0, 3, 1.0f);
+      run_pair(1, 2, -1.0f);
+      run_pair(2, 1, 1.0f);
+      run_pair(3, 0, -1.0f);
+      break;
+  }
+
+  threadgroup float sC[BM][BN];
+  simdgroup_store(acc00, &sC[sg_r + 0][sg_c + 0], BN);
+  simdgroup_store(acc01, &sC[sg_r + 0][sg_c + 8], BN);
+  simdgroup_store(acc10, &sC[sg_r + 8][sg_c + 0], BN);
+  simdgroup_store(acc11, &sC[sg_r + 8][sg_c + 8], BN);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* Cp = C + ulong(plane_out) * strideC;
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    int idx = tid + step * 128;
+    int r = idx >> 5, c = idx & 31;
+    int gr = row0 + r, gc = col0 + c;
+    if (gr < M && gc < N) {
+      ulong off = ulong(gr) * ulong(N) + ulong(gc);
+      float v = sC[r][c];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+#if __METAL_VERSION__ >= 400
+
+kernel void wb_gemm_fwd_h_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(3); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(0); auto sB = mkB(2); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(3); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(0); auto sB = mkB(3); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(2); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dA_h_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(K, N));
+    return t.slice(0, col0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(2); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(3); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(0); auto sB = mkB(2); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(3); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(0); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dB_h_m4_fp16(
+    device half* A [[buffer(0)]],
+    device half* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(M, K));
+    return t.slice(row0, 0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(0); auto sB = mkB(2); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(2); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(1); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(0); auto sB = mkB(3); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(0); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_fwd_h_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(3); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(0); auto sB = mkB(2); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(3); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(0); auto sB = mkB(3); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(0); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(2); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dA_h_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(K, M));
+    return t.slice(0, row0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(K, N));
+    return t.slice(0, col0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(2); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(3); auto sB = mkB(1); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(0); auto sB = mkB(2); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(3); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(0); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_gemm_bwd_dB_h_fp32(
+    device float* A [[buffer(0)]],
+    device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant WbGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int plane_out = int(tgid.z);
+  if (plane_out >= 4) return;
+  const int row0 = int(tgid.y) * WB_M4_BM;
+  const int col0 = int(tgid.x) * WB_M4_BN;
+  if (row0 >= M || col0 >= N) return;
+  const ulong strideA = ulong(M) * ulong(K);
+  const ulong strideB = ulong(K) * ulong(N);
+  const ulong strideC = ulong(M) * ulong(N);
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(
+      WB_M4_BM, WB_M4_BN, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<4>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<4>> op_acc;
+
+  auto mkA = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(comp) * strideA, dextents<int32_t, 2>(M, K));
+    return t.slice(row0, 0);
+  };
+  auto mkB = [&](int comp) {
+    auto t = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        B + ulong(comp) * strideB, dextents<int32_t, 2>(N, K));
+    return t.slice(col0, 0);
+  };
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      C + ulong(plane_out) * strideC, dextents<int32_t, 2>(N, M));
+  auto sC = tC.slice(col0, row0);
+
+  auto sA_probe = mkA(0);
+  auto sB_probe = mkB(0);
+  auto c_pos = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+  bool has_neg = false;
+
+  switch (plane_out) {
+    case 0: {
+      { auto sA = mkA(0); auto sB = mkB(0); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      break;
+    }
+    case 1: {
+      { auto sA = mkA(0); auto sB = mkB(1); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(3); auto sB = mkB(2); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(2); auto sB = mkB(3); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 2: {
+      { auto sA = mkA(0); auto sB = mkB(2); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(1); auto sB = mkB(3); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(2); auto sB = mkB(0); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(1); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+    case 3: {
+      { auto sA = mkA(0); auto sB = mkB(3); op_mul.run(sA, sB, c_pos); }
+      { auto sA = mkA(2); auto sB = mkB(1); op_acc.run(sA, sB, c_pos); }
+      has_neg = true;
+      { auto sA = mkA(1); auto sB = mkB(2); op_mul.run(sA, sB, c_neg); }
+      { auto sA = mkA(3); auto sB = mkB(0); op_acc.run(sA, sB, c_neg); }
+      break;
+    }
+  }
+
+  if (p.beta == 0.0f) {
+    if (has_neg || p.alpha != 1.0f) {
+      #pragma clang loop unroll(full)
+      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+        if (c_pos.is_valid_element(i)) {
+          float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+          c_pos[i] = p.alpha * v;
+        }
+      }
+    }
+  } else {
+    auto c_old = op_mul.get_destination_cooperative_tensor<decltype(sA_probe), decltype(sB_probe), float>();
+    c_old.load(sC);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {
+      if (c_pos.is_valid_element(i)) {
+        float v = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];
+        c_pos[i] = p.alpha * v + p.beta * c_old[i];
+      }
+    }
+  }
+  c_pos.store(sC);
+}
+
+kernel void wb_prep_U_h_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s0 + s1);
+  dst[1UL * stride + ulong(gid)] = half(-s2 + s3);
+  dst[2UL * stride + ulong(gid)] = half(-s0 + s1);
+  dst[3UL * stride + ulong(gid)] = half(s2 + s3);
+  dst[4UL * stride + ulong(gid)] = half(s1 + s3);
+  dst[5UL * stride + ulong(gid)] = half(s1 - s3);
+  dst[6UL * stride + ulong(gid)] = half(s0 + s2);
+  dst[7UL * stride + ulong(gid)] = half(s0 - s2);
+}
+
+kernel void wb_prep_V_h_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s0 + s1);
+  dst[1UL * stride + ulong(gid)] = half(s2 - s3);
+  dst[2UL * stride + ulong(gid)] = half(s2 + s3);
+  dst[3UL * stride + ulong(gid)] = half(-s0 + s1);
+  dst[4UL * stride + ulong(gid)] = half(s1 + s2);
+  dst[5UL * stride + ulong(gid)] = half(s1 - s2);
+  dst[6UL * stride + ulong(gid)] = half(s0 - s3);
+  dst[7UL * stride + ulong(gid)] = half(s0 + s3);
+}
+
+kernel void wb_prep_W_h_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = half(s1);
+  dst[1UL * stride + ulong(gid)] = half(s0);
+  dst[2UL * stride + ulong(gid)] = half(-s2);
+  dst[3UL * stride + ulong(gid)] = half(-s3);
+  dst[4UL * stride + ulong(gid)] = half(-0.5f * s0 - 0.5f * s1 + 0.5f * s2 + 0.5f * s3);
+  dst[5UL * stride + ulong(gid)] = half(-0.5f * s0 - 0.5f * s1 - 0.5f * s2 - 0.5f * s3);
+  dst[6UL * stride + ulong(gid)] = half(0.5f * s0 - 0.5f * s1 + 0.5f * s2 - 0.5f * s3);
+  dst[7UL * stride + ulong(gid)] = half(0.5f * s0 - 0.5f * s1 - 0.5f * s2 + 0.5f * s3);
+}
+
+kernel void wb_prep_U_h_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s0 + s1);
+  dst[1UL * stride + ulong(gid)] = float(-s2 + s3);
+  dst[2UL * stride + ulong(gid)] = float(-s0 + s1);
+  dst[3UL * stride + ulong(gid)] = float(s2 + s3);
+  dst[4UL * stride + ulong(gid)] = float(s1 + s3);
+  dst[5UL * stride + ulong(gid)] = float(s1 - s3);
+  dst[6UL * stride + ulong(gid)] = float(s0 + s2);
+  dst[7UL * stride + ulong(gid)] = float(s0 - s2);
+}
+
+kernel void wb_prep_V_h_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s0 + s1);
+  dst[1UL * stride + ulong(gid)] = float(s2 - s3);
+  dst[2UL * stride + ulong(gid)] = float(s2 + s3);
+  dst[3UL * stride + ulong(gid)] = float(-s0 + s1);
+  dst[4UL * stride + ulong(gid)] = float(s1 + s2);
+  dst[5UL * stride + ulong(gid)] = float(s1 - s2);
+  dst[6UL * stride + ulong(gid)] = float(s0 - s3);
+  dst[7UL * stride + ulong(gid)] = float(s0 + s3);
+}
+
+kernel void wb_prep_W_h_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint32_t& plane_elems [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= plane_elems) return;
+  const ulong stride = ulong(plane_elems);
+  const float s0 = float(src[0UL * stride + ulong(gid)]);
+  const float s1 = float(src[1UL * stride + ulong(gid)]);
+  const float s2 = float(src[2UL * stride + ulong(gid)]);
+  const float s3 = float(src[3UL * stride + ulong(gid)]);
+  dst[0UL * stride + ulong(gid)] = float(s1);
+  dst[1UL * stride + ulong(gid)] = float(s0);
+  dst[2UL * stride + ulong(gid)] = float(-s2);
+  dst[3UL * stride + ulong(gid)] = float(-s3);
+  dst[4UL * stride + ulong(gid)] = float(-0.5f * s0 - 0.5f * s1 + 0.5f * s2 + 0.5f * s3);
+  dst[5UL * stride + ulong(gid)] = float(-0.5f * s0 - 0.5f * s1 - 0.5f * s2 - 0.5f * s3);
+  dst[6UL * stride + ulong(gid)] = float(0.5f * s0 - 0.5f * s1 + 0.5f * s2 - 0.5f * s3);
+  dst[7UL * stride + ulong(gid)] = float(0.5f * s0 - 0.5f * s1 - 0.5f * s2 + 0.5f * s3);
+}
+
+kernel void wb_recombine_W_h_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  const float q3 = Q_hat[3UL * plane_elems + ulong(gid)];
+  const float q4 = Q_hat[4UL * plane_elems + ulong(gid)];
+  const float q5 = Q_hat[5UL * plane_elems + ulong(gid)];
+  const float q6 = Q_hat[6UL * plane_elems + ulong(gid)];
+  const float q7 = Q_hat[7UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q1 - 0.5f * q4 - 0.5f * q5 + 0.5f * q6 + 0.5f * q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = q0 - 0.5f * q4 - 0.5f * q5 - 0.5f * q6 - 0.5f * q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 2UL * plane_elems + ulong(gid);
+    const float v = -q2 + 0.5f * q4 - 0.5f * q5 + 0.5f * q6 - 0.5f * q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 3UL * plane_elems + ulong(gid);
+    const float v = -q3 + 0.5f * q4 - 0.5f * q5 - 0.5f * q6 + 0.5f * q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+kernel void wb_recombine_U_h_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  const float q3 = Q_hat[3UL * plane_elems + ulong(gid)];
+  const float q4 = Q_hat[4UL * plane_elems + ulong(gid)];
+  const float q5 = Q_hat[5UL * plane_elems + ulong(gid)];
+  const float q6 = Q_hat[6UL * plane_elems + ulong(gid)];
+  const float q7 = Q_hat[7UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q0 - q2 + q6 + q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = q0 + q2 + q4 + q5;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 2UL * plane_elems + ulong(gid);
+    const float v = -q1 + q3 + q6 - q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 3UL * plane_elems + ulong(gid);
+    const float v = q1 + q3 + q4 - q5;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+kernel void wb_recombine_V_h_f32(
+    device const float* Q_hat [[buffer(0)]],
+    device float* C [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  const ulong plane_elems = ulong(p.M) * ulong(p.N);
+  if (ulong(gid) >= plane_elems) return;
+  const float q0 = Q_hat[0UL * plane_elems + ulong(gid)];
+  const float q1 = Q_hat[1UL * plane_elems + ulong(gid)];
+  const float q2 = Q_hat[2UL * plane_elems + ulong(gid)];
+  const float q3 = Q_hat[3UL * plane_elems + ulong(gid)];
+  const float q4 = Q_hat[4UL * plane_elems + ulong(gid)];
+  const float q5 = Q_hat[5UL * plane_elems + ulong(gid)];
+  const float q6 = Q_hat[6UL * plane_elems + ulong(gid)];
+  const float q7 = Q_hat[7UL * plane_elems + ulong(gid)];
+  {
+    const ulong off = 0UL * plane_elems + ulong(gid);
+    const float v = q0 - q3 + q6 + q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 1UL * plane_elems + ulong(gid);
+    const float v = q0 + q3 + q4 + q5;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 2UL * plane_elems + ulong(gid);
+    const float v = q1 + q2 + q4 - q5;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+  {
+    const ulong off = 3UL * plane_elems + ulong(gid);
+    const float v = -q1 + q2 - q6 + q7;
+    C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);
+  }
+}
+
+#endif  // __METAL_VERSION__ >= 400
+
+// ============================================================================
+// Algebra: Cl(3,0) (dim=8, sig=M_2(C), STABLE=32M, MIN_MUL=24M)
+// ============================================================================
+
+kernel void wb_wbpack_cl30_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],  // (rows, cols)
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = dims.x, C = dims.y;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float x0 = float(src[0UL * plane + pos]);
+  const float x1 = float(src[1UL * plane + pos]);
+  const float x2 = float(src[2UL * plane + pos]);
+  const float x3 = float(src[3UL * plane + pos]);
+  const float x4 = float(src[4UL * plane + pos]);
+  const float x5 = float(src[5UL * plane + pos]);
+  const float x6 = float(src[6UL * plane + pos]);
+  const float x7 = float(src[7UL * plane + pos]);
+  ((device half2*)(dst + 0UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = half2(half(0.707106781f * x0 - 0.707106781f * x1), half(-0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5));
+  ((device half2*)(dst + 0UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = half2(half(-0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5), half(0.707106781f * x0 + 0.707106781f * x1));
+  ((device half2*)(dst + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = half2(half(0.707106781f * x6 - 0.707106781f * x7), half(-0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5));
+  ((device half2*)(dst + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = half2(half(0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5), half(-0.707106781f * x6 - 0.707106781f * x7));
+}
+
+kernel void wb_wbpack_cl30_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],  // (rows, cols)
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = dims.x, C = dims.y;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float x0 = float(src[0UL * plane + pos]);
+  const float x1 = float(src[1UL * plane + pos]);
+  const float x2 = float(src[2UL * plane + pos]);
+  const float x3 = float(src[3UL * plane + pos]);
+  const float x4 = float(src[4UL * plane + pos]);
+  const float x5 = float(src[5UL * plane + pos]);
+  const float x6 = float(src[6UL * plane + pos]);
+  const float x7 = float(src[7UL * plane + pos]);
+  ((device float2*)(dst + 0UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = float2(float(0.707106781f * x0 - 0.707106781f * x1), float(-0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5));
+  ((device float2*)(dst + 0UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = float2(float(-0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5), float(0.707106781f * x0 + 0.707106781f * x1));
+  ((device float2*)(dst + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = float2(float(0.707106781f * x6 - 0.707106781f * x7), float(-0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5));
+  ((device float2*)(dst + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = float2(float(0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5), float(-0.707106781f * x6 - 0.707106781f * x7));
+}
+
+kernel void wb_wbunpack_cl30_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],  // M=rows, N=cols, alpha, beta
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = p.M, C = p.N;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float2 v_0 = ((device const float2*)(src + 0UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c];
+  const float y0 = v_0.x, y1 = v_0.y;
+  const float2 v_2 = ((device const float2*)(src + 0UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c];
+  const float y2 = v_2.x, y3 = v_2.y;
+  const float2 v_4 = ((device const float2*)(src + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c];
+  const float y4 = v_4.x, y5 = v_4.y;
+  const float2 v_6 = ((device const float2*)(src + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c];
+  const float y6 = v_6.x, y7 = v_6.y;
+  {
+    const ulong off = 0UL * plane + pos;
+    const float v = y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 1UL * plane + pos;
+    const float v = -y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 2UL * plane + pos;
+    const float v = -0.999092594f * y1 - 0.999092594f * y2 - 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 3UL * plane + pos;
+    const float v = 0.999092594f * y1 - 0.999092594f * y2 + 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 4UL * plane + pos;
+    const float v = -0.0425909362f * y1 - 0.0425909362f * y2 + 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 5UL * plane + pos;
+    const float v = 0.0425909362f * y1 - 0.0425909362f * y2 - 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 6UL * plane + pos;
+    const float v = y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 7UL * plane + pos;
+    const float v = -y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+// ============================================================================
+// Algebra: R[D4] (dim=8, sig=R + R + R + R + M_2(R), STABLE=12M, MIN_MUL=12M)
+// ============================================================================
+
+kernel void wb_wbpack_d4_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],  // (rows, cols)
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = dims.x, C = dims.y;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float x0 = float(src[0UL * plane + pos]);
+  const float x1 = float(src[1UL * plane + pos]);
+  const float x2 = float(src[2UL * plane + pos]);
+  const float x3 = float(src[3UL * plane + pos]);
+  const float x4 = float(src[4UL * plane + pos]);
+  const float x5 = float(src[5UL * plane + pos]);
+  const float x6 = float(src[6UL * plane + pos]);
+  const float x7 = float(src[7UL * plane + pos]);
+  dst[0UL * plane + pos] = half(0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 - 0.353553391f * x4 + 0.353553391f * x5 - 0.353553391f * x6 + 0.353553391f * x7);
+  dst[1UL * plane + pos] = half(0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 + 0.353553391f * x4 + 0.353553391f * x5 + 0.353553391f * x6 + 0.353553391f * x7);
+  dst[2UL * plane + pos] = half(0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 + 0.353553391f * x4 - 0.353553391f * x5 + 0.353553391f * x6 - 0.353553391f * x7);
+  dst[3UL * plane + pos] = half(0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 - 0.353553391f * x4 - 0.353553391f * x5 - 0.353553391f * x6 - 0.353553391f * x7);
+  ((device half2*)(dst + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = half2(half(0.5f * x0 - 0.5f * x2 - 0.332182725f * x4 + 0.373703943f * x5 + 0.332182725f * x6 - 0.373703943f * x7), half(0.5f * x1 - 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7));
+  ((device half2*)(dst + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = half2(half(-0.5f * x1 + 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7), half(0.5f * x0 - 0.5f * x2 + 0.332182725f * x4 - 0.373703943f * x5 - 0.332182725f * x6 + 0.373703943f * x7));
+}
+
+kernel void wb_wbpack_d4_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],  // (rows, cols)
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = dims.x, C = dims.y;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float x0 = float(src[0UL * plane + pos]);
+  const float x1 = float(src[1UL * plane + pos]);
+  const float x2 = float(src[2UL * plane + pos]);
+  const float x3 = float(src[3UL * plane + pos]);
+  const float x4 = float(src[4UL * plane + pos]);
+  const float x5 = float(src[5UL * plane + pos]);
+  const float x6 = float(src[6UL * plane + pos]);
+  const float x7 = float(src[7UL * plane + pos]);
+  dst[0UL * plane + pos] = float(0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 - 0.353553391f * x4 + 0.353553391f * x5 - 0.353553391f * x6 + 0.353553391f * x7);
+  dst[1UL * plane + pos] = float(0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 + 0.353553391f * x4 + 0.353553391f * x5 + 0.353553391f * x6 + 0.353553391f * x7);
+  dst[2UL * plane + pos] = float(0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 + 0.353553391f * x4 - 0.353553391f * x5 + 0.353553391f * x6 - 0.353553391f * x7);
+  dst[3UL * plane + pos] = float(0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 - 0.353553391f * x4 - 0.353553391f * x5 - 0.353553391f * x6 - 0.353553391f * x7);
+  ((device float2*)(dst + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c] = float2(float(0.5f * x0 - 0.5f * x2 - 0.332182725f * x4 + 0.373703943f * x5 + 0.332182725f * x6 - 0.373703943f * x7), float(0.5f * x1 - 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7));
+  ((device float2*)(dst + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c] = float2(float(-0.5f * x1 + 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7), float(0.5f * x0 - 0.5f * x2 + 0.332182725f * x4 - 0.373703943f * x5 - 0.332182725f * x6 + 0.373703943f * x7));
+}
+
+kernel void wb_wbunpack_d4_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant WbGemmParams& p [[buffer(2)]],  // M=rows, N=cols, alpha, beta
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint R = p.M, C = p.N;
+  const uint r = gid.y, c = gid.x;
+  if (r >= R || c >= C) return;
+  const ulong plane = ulong(R) * ulong(C);
+  const ulong pos = ulong(r) * ulong(C) + ulong(c);
+  const float y0 = src[0UL * plane + pos];
+  const float y1 = src[1UL * plane + pos];
+  const float y2 = src[2UL * plane + pos];
+  const float y3 = src[3UL * plane + pos];
+  const float2 v_4 = ((device const float2*)(src + 4UL * plane + (ulong(r) * 2UL + 0UL) * (ulong(C) * 2UL)))[c];
+  const float y4 = v_4.x, y5 = v_4.y;
+  const float2 v_6 = ((device const float2*)(src + 4UL * plane + (ulong(r) * 2UL + 1UL) * (ulong(C) * 2UL)))[c];
+  const float y6 = v_6.x, y7 = v_6.y;
+  {
+    const ulong off = 0UL * plane + pos;
+    const float v = y0 + y1 + y2 + y3 + y4 + y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 1UL * plane + pos;
+    const float v = -y0 + y1 - y2 + y3 + y5 - y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 2UL * plane + pos;
+    const float v = y0 + y1 + y2 + y3 - y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 3UL * plane + pos;
+    const float v = -y0 + y1 - y2 + y3 - y5 + y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 4UL * plane + pos;
+    const float v = -y0 + y1 + y2 - y3 - 0.66436545f * y4 - 0.747407886f * y5 - 0.747407886f * y6 + 0.66436545f * y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 5UL * plane + pos;
+    const float v = y0 + y1 - y2 - y3 + 0.747407886f * y4 - 0.66436545f * y5 - 0.66436545f * y6 - 0.747407886f * y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 6UL * plane + pos;
+    const float v = -y0 + y1 + y2 - y3 + 0.66436545f * y4 + 0.747407886f * y5 + 0.747407886f * y6 - 0.66436545f * y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const ulong off = 7UL * plane + pos;
+    const float v = y0 + y1 - y2 - y3 - 0.747407886f * y4 + 0.66436545f * y5 + 0.66436545f * y6 + 0.747407886f * y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+

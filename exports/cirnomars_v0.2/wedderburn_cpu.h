@@ -1,0 +1,1237 @@
+#pragma once
+// ============================================================================
+// wedderburn-gemm — Generated Zero-Dependency CPU Reference & Multi-Core NEON
+// Contract Version: v0.2 — AUTO-GENERATED for C, H, Cl(3,0), R[D4]
+// ============================================================================
+
+#include "wedderburn_abi.h"
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define WB_HAS_NEON 1
+#else
+#define WB_HAS_NEON 0
+#endif
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#define WB_HAS_GCD 1
+#else
+#define WB_HAS_GCD 0
+#endif
+
+namespace wb_cpu {
+
+namespace detail {
+
+inline void real_gemm_neon_tile(const float* A, const float* B, float* C,
+                                size_t M, size_t N, size_t K,
+                                bool transA, bool transB,
+                                float alpha, float beta,
+                                size_t m0, size_t m1) {
+  // Block K and N for L1 cache residency; 4x16 NEON FMA micro-kernel for NN fast path
+  for (size_t m = m0; m < m1; ++m) {
+    float* cr = C + m * N;
+    if (beta == 0.0f) std::memset(cr, 0, N * sizeof(float));
+    else if (beta != 1.0f) for (size_t n = 0; n < N; ++n) cr[n] *= beta;
+  }
+  if (!transB) {
+    constexpr size_t BK = 64;
+    for (size_t k0 = 0; k0 < K; k0 += BK) {
+      const size_t k1 = std::min(K, k0 + BK);
+      for (size_t m = m0; m < m1; ++m) {
+        float* cr = C + m * N;
+        for (size_t k = k0; k < k1; ++k) {
+          const float av = alpha * (transA ? A[k * M + m] : A[m * K + k]);
+          const float* br = B + k * N;
+#if WB_HAS_NEON
+          const float32x4_t va = vdupq_n_f32(av);
+          size_t n = 0;
+          for (; n + 16 <= N; n += 16) {
+            vst1q_f32(cr + n + 0,  vfmaq_f32(vld1q_f32(cr + n + 0),  vld1q_f32(br + n + 0),  va));
+            vst1q_f32(cr + n + 4,  vfmaq_f32(vld1q_f32(cr + n + 4),  vld1q_f32(br + n + 4),  va));
+            vst1q_f32(cr + n + 8,  vfmaq_f32(vld1q_f32(cr + n + 8),  vld1q_f32(br + n + 8),  va));
+            vst1q_f32(cr + n + 12, vfmaq_f32(vld1q_f32(cr + n + 12), vld1q_f32(br + n + 12), va));
+          }
+          for (; n + 4 <= N; n += 4) {
+            vst1q_f32(cr + n, vfmaq_f32(vld1q_f32(cr + n), vld1q_f32(br + n), va));
+          }
+          for (; n < N; ++n) cr[n] += av * br[n];
+#else
+          for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];
+#endif
+        }
+      }
+    }
+  } else {
+    // NT path (B is N x K row-major): dot products over K with NEON
+    for (size_t m = m0; m < m1; ++m) {
+      const float* ar = A + m * K;
+      float* cr = C + m * N;
+      for (size_t n = 0; n < N; ++n) {
+        const float* br = B + n * K;
+#if WB_HAS_NEON
+        float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+        size_t k = 0;
+        for (; k + 8 <= K; k += 8) {
+          acc0 = vfmaq_f32(acc0, vld1q_f32(ar + k),     vld1q_f32(br + k));
+          acc1 = vfmaq_f32(acc1, vld1q_f32(ar + k + 4), vld1q_f32(br + k + 4));
+        }
+        float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+        for (; k < K; ++k) s += ar[k] * br[k];
+#else
+        float s = 0.0f;
+        for (size_t k = 0; k < K; ++k) s += ar[k] * br[k];
+#endif
+        cr[n] += alpha * s;
+      }
+    }
+  }
+}
+
+inline void real_gemm_neon(const float* A, const float* B, float* C,
+                           size_t M, size_t N, size_t K,
+                           bool transA, bool transB, float alpha, float beta) {
+#if WB_HAS_GCD
+  if (M >= 32 && M * N * K >= 131072) {
+    const size_t chunk = std::max<size_t>(16, (M + 11) / 12);
+    const size_t n_tasks = (M + chunk - 1) / chunk;
+    struct Ctx { const float* A; const float* B; float* C; size_t M, N, K, chunk; bool tA, tB; float a, b; };
+    Ctx ctx{A, B, C, M, N, K, chunk, transA, transB, alpha, beta};
+    dispatch_apply_f(n_tasks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx,
+                     [](void* raw, size_t tid) {
+                       const Ctx* c = static_cast<const Ctx*>(raw);
+                       size_t m0 = tid * c->chunk;
+                       size_t m1 = std::min(c->M, m0 + c->chunk);
+                       real_gemm_neon_tile(c->A, c->B, c->C, c->M, c->N, c->K, c->tA, c->tB, c->a, c->b, m0, m1);
+                     });
+    return;
+  }
+#endif
+  real_gemm_neon_tile(A, B, C, M, N, K, transA, transB, alpha, beta, 0, M);
+}
+
+}  // namespace detail
+
+// ----------------------------------------------------------------------------
+// Algebra: C (dim=2, sig=C)
+// ----------------------------------------------------------------------------
+
+inline void wb_gemm_fwd_c_fp64(const double* A, const double* B, double* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 2 * sC; ++idx) C[idx] = (beta == 0.0) ? 0.0 : (beta * C[idx]);
+  static constexpr int nz_i[4] = {0,0,1,1};
+  static constexpr int nz_j[4] = {0,1,0,1};
+  static constexpr int nz_k[4] = {0,1,1,0};
+  static constexpr double nz_v[4] = {1.0,1.0,1.0,-1.0};
+  for (size_t e = 0; e < 4; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap = A + size_t(nz_i[e]) * sA;
+    const double* Bp = B + size_t(nz_j[e]) * sB;
+    double* Cp = C + size_t(nz_k[e]) * sC;
+    for (size_t m = 0; m < M; ++m)
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * Ap[m * K + k];
+        const double* br = Bp + k * N;
+        double* cr = Cp + m * N;
+        for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];
+      }
+  }
+}
+
+inline void wb_gemm_bwd_dA_c_fp64(const double* dC, const double* B, double* dA, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sDC = M * N, sB = K * N, sDA = M * K;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 2 * sDA; ++idx) dA[idx] = (beta == 0.0) ? 0.0 : (beta * dA[idx]);
+  static constexpr int nz_i[4] = {0,0,1,1};
+  static constexpr int nz_j[4] = {0,1,0,1};
+  static constexpr int nz_k[4] = {0,1,1,0};
+  static constexpr double nz_v[4] = {1.0,1.0,1.0,-1.0};
+  for (size_t e = 0; e < 4; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    const double* Bp  = B  + size_t(nz_j[e]) * sB;
+    double* dAp       = dA + size_t(nz_i[e]) * sDA;
+    for (size_t m = 0; m < M; ++m) {
+      const double* dcr = dCp + m * N; double* dar = dAp + m * K;
+      for (size_t k = 0; k < K; ++k) {
+        const double* br = Bp + k * N; double acc = 0.0;
+        for (size_t n = 0; n < N; ++n) acc += dcr[n] * br[n];
+        dar[k] += sc * acc;
+      }
+    }
+  }
+}
+
+inline void wb_gemm_bwd_dB_c_fp64(const double* A, const double* dC, double* dB, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sDC = M * N, sDB = K * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 2 * sDB; ++idx) dB[idx] = (beta == 0.0) ? 0.0 : (beta * dB[idx]);
+  static constexpr int nz_i[4] = {0,0,1,1};
+  static constexpr int nz_j[4] = {0,1,0,1};
+  static constexpr int nz_k[4] = {0,1,1,0};
+  static constexpr double nz_v[4] = {1.0,1.0,1.0,-1.0};
+  for (size_t e = 0; e < 4; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap  = A  + size_t(nz_i[e]) * sA;
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    double* dBp       = dB + size_t(nz_j[e]) * sDB;
+    for (size_t m = 0; m < M; ++m) {
+      const double* ar = Ap + m * K; const double* dcr = dCp + m * N;
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * ar[k]; double* dbr = dBp + k * N;
+        for (size_t n = 0; n < N; ++n) dbr[n] += av * dcr[n];
+      }
+    }
+  }
+}
+
+inline void wb_gemv_fwd_c_neon_range(const float* x, const float* B, float* y, const WbGemmParams& p, size_t n_begin, size_t n_end) {
+  const size_t N = p.N, K = p.K, sB = K * N;
+  const float alpha = p.alpha, beta = p.beta;
+  size_t n0 = n_begin;
+#if WB_HAS_NEON
+  for (; n0 + 16 <= n_end; n0 += 16) {
+    float32x4_t acc_0_0 = vdupq_n_f32(0.0f), acc_0_1 = vdupq_n_f32(0.0f), acc_0_2 = vdupq_n_f32(0.0f), acc_0_3 = vdupq_n_f32(0.0f);
+    float32x4_t acc_1_0 = vdupq_n_f32(0.0f), acc_1_1 = vdupq_n_f32(0.0f), acc_1_2 = vdupq_n_f32(0.0f), acc_1_3 = vdupq_n_f32(0.0f);
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 0 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[1 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+    }
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 1 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(-x[1 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+    }
+    const float32x4_t va = vdupq_n_f32(alpha), vb = vdupq_n_f32(beta);
+    if (beta == 0.0f) {
+      { float* yp = y + 0 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_0_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_0_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_0_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_0_3, va)); }
+      { float* yp = y + 1 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_1_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_1_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_1_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_1_3, va)); }
+    } else {
+      { float* yp = y + 0 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_0_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_0_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_0_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_0_3, va)); }
+      { float* yp = y + 1 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_1_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_1_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_1_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_1_3, va)); }
+    }
+  }
+#endif
+  for (size_t n = n0; n < n_end; ++n) {
+    float acc[2] = {0.0f};
+    { float p_acc[2] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[0 * sB + k * N + n];
+      p_acc[0] += bv * x[0 * K + k];
+      p_acc[1] += bv * x[1 * K + k];
+    } for (int ko = 0; ko < 2; ++ko) acc[ko] += p_acc[ko]; }
+    { float p_acc[2] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[1 * sB + k * N + n];
+      p_acc[0] -= bv * x[1 * K + k];
+      p_acc[1] += bv * x[0 * K + k];
+    } for (int ko = 0; ko < 2; ++ko) acc[ko] += p_acc[ko]; }
+    for (int ko = 0; ko < 2; ++ko) { float& dst = y[size_t(ko) * N + n]; dst = (beta == 0.0f) ? (alpha * acc[ko]) : (alpha * acc[ko] + beta * dst); }
+  }
+}
+
+inline void wb_gemv_fwd_c_neon(const float* x, const float* B, float* y, const WbGemmParams& p) {
+#if WB_HAS_GCD
+  if (size_t(p.K) * size_t(p.N) >= 160000) {
+    constexpr size_t kChunk = 80; const size_t nt = (p.N + kChunk - 1) / kChunk;
+    struct Ctx { const float* x; const float* B; float* y; WbGemmParams p; size_t c; }; Ctx ctx{x, B, y, p, kChunk};
+    dispatch_apply_f(nt, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx, [](void* raw, size_t tid) { const Ctx* c = static_cast<const Ctx*>(raw); size_t b = tid * c->c; wb_gemv_fwd_c_neon_range(c->x, c->B, c->y, c->p, b, std::min(size_t(c->p.N), b + c->c)); }); return;
+  }
+#endif
+  wb_gemv_fwd_c_neon_range(x, B, y, p, 0, p.N);
+}
+
+inline void wb_gemv_fwd_c_neon_i8(const float* x, const int8_t* B_q8, const float* B_scale, float* y, const WbGemmParams& p) {
+  const size_t N = p.N, K = p.K, sB = K * N; const float alpha = p.alpha, beta = p.beta;
+  for (size_t n = 0; n < N; ++n) {
+    float acc[2] = {0.0f};
+    { const float sc = B_scale[0]; float p_acc[2] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[0 * sB + k * N + n]) * sc;
+      p_acc[0] += bv * x[0 * K + k];
+      p_acc[1] += bv * x[1 * K + k];
+    } for (int ko = 0; ko < 2; ++ko) acc[ko] += p_acc[ko]; }
+    { const float sc = B_scale[1]; float p_acc[2] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[1 * sB + k * N + n]) * sc;
+      p_acc[0] -= bv * x[1 * K + k];
+      p_acc[1] += bv * x[0 * K + k];
+    } for (int ko = 0; ko < 2; ++ko) acc[ko] += p_acc[ko]; }
+    for (int ko = 0; ko < 2; ++ko) { float& dst = y[size_t(ko) * N + n]; dst = (beta == 0.0f) ? (alpha * acc[ko]) : (alpha * acc[ko] + beta * dst); }
+  }
+}
+
+inline void wb_gemm_fwd_c_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  if (p.M == 1) { wb_gemv_fwd_c_neon(A, B, C, p); return; }
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 2 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  static constexpr float V[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  static constexpr float W[3][2] = {
+    {1.0f, -1.0f},
+    {-1.0f, -1.0f},
+    {0.0f, 1.0f}
+  };
+  for (int r = 0; r < 3; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 2; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 2; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, false, false, 1.0f, 0.0f);
+    for (int k = 0; k < 2; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+inline void wb_gemm_bwd_dA_c_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 2 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[3][2] = {
+    {1.0f, -1.0f},
+    {-1.0f, -1.0f},
+    {0.0f, 1.0f}
+  };
+  static constexpr float V[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  static constexpr float W[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  for (int r = 0; r < 3; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 2; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 2; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, false, true, 1.0f, 0.0f);
+    for (int k = 0; k < 2; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+inline void wb_gemm_bwd_dB_c_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 2 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  static constexpr float V[3][2] = {
+    {1.0f, -1.0f},
+    {-1.0f, -1.0f},
+    {0.0f, 1.0f}
+  };
+  static constexpr float W[3][2] = {
+    {1.0f, 0.0f},
+    {0.0f, 1.0f},
+    {1.0f, 1.0f}
+  };
+  for (int r = 0; r < 3; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 2; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 2; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, true, false, 1.0f, 0.0f);
+    for (int k = 0; k < 2; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Algebra: H (dim=4, sig=H)
+// ----------------------------------------------------------------------------
+
+inline void wb_gemm_fwd_h_fp64(const double* A, const double* B, double* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 4 * sC; ++idx) C[idx] = (beta == 0.0) ? 0.0 : (beta * C[idx]);
+  static constexpr int nz_i[16] = {0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3};
+  static constexpr int nz_j[16] = {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3};
+  static constexpr int nz_k[16] = {0,1,2,3,1,0,3,2,2,3,0,1,3,2,1,0};
+  static constexpr double nz_v[16] = {1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 16; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap = A + size_t(nz_i[e]) * sA;
+    const double* Bp = B + size_t(nz_j[e]) * sB;
+    double* Cp = C + size_t(nz_k[e]) * sC;
+    for (size_t m = 0; m < M; ++m)
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * Ap[m * K + k];
+        const double* br = Bp + k * N;
+        double* cr = Cp + m * N;
+        for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];
+      }
+  }
+}
+
+inline void wb_gemm_bwd_dA_h_fp64(const double* dC, const double* B, double* dA, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sDC = M * N, sB = K * N, sDA = M * K;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 4 * sDA; ++idx) dA[idx] = (beta == 0.0) ? 0.0 : (beta * dA[idx]);
+  static constexpr int nz_i[16] = {0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3};
+  static constexpr int nz_j[16] = {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3};
+  static constexpr int nz_k[16] = {0,1,2,3,1,0,3,2,2,3,0,1,3,2,1,0};
+  static constexpr double nz_v[16] = {1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 16; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    const double* Bp  = B  + size_t(nz_j[e]) * sB;
+    double* dAp       = dA + size_t(nz_i[e]) * sDA;
+    for (size_t m = 0; m < M; ++m) {
+      const double* dcr = dCp + m * N; double* dar = dAp + m * K;
+      for (size_t k = 0; k < K; ++k) {
+        const double* br = Bp + k * N; double acc = 0.0;
+        for (size_t n = 0; n < N; ++n) acc += dcr[n] * br[n];
+        dar[k] += sc * acc;
+      }
+    }
+  }
+}
+
+inline void wb_gemm_bwd_dB_h_fp64(const double* A, const double* dC, double* dB, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sDC = M * N, sDB = K * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 4 * sDB; ++idx) dB[idx] = (beta == 0.0) ? 0.0 : (beta * dB[idx]);
+  static constexpr int nz_i[16] = {0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3};
+  static constexpr int nz_j[16] = {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3};
+  static constexpr int nz_k[16] = {0,1,2,3,1,0,3,2,2,3,0,1,3,2,1,0};
+  static constexpr double nz_v[16] = {1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 16; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap  = A  + size_t(nz_i[e]) * sA;
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    double* dBp       = dB + size_t(nz_j[e]) * sDB;
+    for (size_t m = 0; m < M; ++m) {
+      const double* ar = Ap + m * K; const double* dcr = dCp + m * N;
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * ar[k]; double* dbr = dBp + k * N;
+        for (size_t n = 0; n < N; ++n) dbr[n] += av * dcr[n];
+      }
+    }
+  }
+}
+
+inline void wb_gemv_fwd_h_neon_range(const float* x, const float* B, float* y, const WbGemmParams& p, size_t n_begin, size_t n_end) {
+  const size_t N = p.N, K = p.K, sB = K * N;
+  const float alpha = p.alpha, beta = p.beta;
+  size_t n0 = n_begin;
+#if WB_HAS_NEON
+  for (; n0 + 16 <= n_end; n0 += 16) {
+    float32x4_t acc_0_0 = vdupq_n_f32(0.0f), acc_0_1 = vdupq_n_f32(0.0f), acc_0_2 = vdupq_n_f32(0.0f), acc_0_3 = vdupq_n_f32(0.0f);
+    float32x4_t acc_1_0 = vdupq_n_f32(0.0f), acc_1_1 = vdupq_n_f32(0.0f), acc_1_2 = vdupq_n_f32(0.0f), acc_1_3 = vdupq_n_f32(0.0f);
+    float32x4_t acc_2_0 = vdupq_n_f32(0.0f), acc_2_1 = vdupq_n_f32(0.0f), acc_2_2 = vdupq_n_f32(0.0f), acc_2_3 = vdupq_n_f32(0.0f);
+    float32x4_t acc_3_0 = vdupq_n_f32(0.0f), acc_3_1 = vdupq_n_f32(0.0f), acc_3_2 = vdupq_n_f32(0.0f), acc_3_3 = vdupq_n_f32(0.0f);
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_2_0 = vdupq_n_f32(0.0f), p_2_1 = vdupq_n_f32(0.0f), p_2_2 = vdupq_n_f32(0.0f), p_2_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_3_0 = vdupq_n_f32(0.0f), p_3_1 = vdupq_n_f32(0.0f), p_3_2 = vdupq_n_f32(0.0f), p_3_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 0 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[1 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[2 * K + k]);
+          p_2_0 = vfmaq_f32(p_2_0, b0, vc); p_2_1 = vfmaq_f32(p_2_1, b1, vc);
+          p_2_2 = vfmaq_f32(p_2_2, b2, vc); p_2_3 = vfmaq_f32(p_2_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[3 * K + k]);
+          p_3_0 = vfmaq_f32(p_3_0, b0, vc); p_3_1 = vfmaq_f32(p_3_1, b1, vc);
+          p_3_2 = vfmaq_f32(p_3_2, b2, vc); p_3_3 = vfmaq_f32(p_3_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+      acc_2_0 = vaddq_f32(acc_2_0, p_2_0); acc_2_1 = vaddq_f32(acc_2_1, p_2_1);
+      acc_2_2 = vaddq_f32(acc_2_2, p_2_2); acc_2_3 = vaddq_f32(acc_2_3, p_2_3);
+      acc_3_0 = vaddq_f32(acc_3_0, p_3_0); acc_3_1 = vaddq_f32(acc_3_1, p_3_1);
+      acc_3_2 = vaddq_f32(acc_3_2, p_3_2); acc_3_3 = vaddq_f32(acc_3_3, p_3_3);
+    }
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_2_0 = vdupq_n_f32(0.0f), p_2_1 = vdupq_n_f32(0.0f), p_2_2 = vdupq_n_f32(0.0f), p_2_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_3_0 = vdupq_n_f32(0.0f), p_3_1 = vdupq_n_f32(0.0f), p_3_2 = vdupq_n_f32(0.0f), p_3_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 1 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(-x[1 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[3 * K + k]);
+          p_2_0 = vfmaq_f32(p_2_0, b0, vc); p_2_1 = vfmaq_f32(p_2_1, b1, vc);
+          p_2_2 = vfmaq_f32(p_2_2, b2, vc); p_2_3 = vfmaq_f32(p_2_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(-x[2 * K + k]);
+          p_3_0 = vfmaq_f32(p_3_0, b0, vc); p_3_1 = vfmaq_f32(p_3_1, b1, vc);
+          p_3_2 = vfmaq_f32(p_3_2, b2, vc); p_3_3 = vfmaq_f32(p_3_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+      acc_2_0 = vaddq_f32(acc_2_0, p_2_0); acc_2_1 = vaddq_f32(acc_2_1, p_2_1);
+      acc_2_2 = vaddq_f32(acc_2_2, p_2_2); acc_2_3 = vaddq_f32(acc_2_3, p_2_3);
+      acc_3_0 = vaddq_f32(acc_3_0, p_3_0); acc_3_1 = vaddq_f32(acc_3_1, p_3_1);
+      acc_3_2 = vaddq_f32(acc_3_2, p_3_2); acc_3_3 = vaddq_f32(acc_3_3, p_3_3);
+    }
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_2_0 = vdupq_n_f32(0.0f), p_2_1 = vdupq_n_f32(0.0f), p_2_2 = vdupq_n_f32(0.0f), p_2_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_3_0 = vdupq_n_f32(0.0f), p_3_1 = vdupq_n_f32(0.0f), p_3_2 = vdupq_n_f32(0.0f), p_3_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 2 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(-x[2 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(-x[3 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_2_0 = vfmaq_f32(p_2_0, b0, vc); p_2_1 = vfmaq_f32(p_2_1, b1, vc);
+          p_2_2 = vfmaq_f32(p_2_2, b2, vc); p_2_3 = vfmaq_f32(p_2_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[1 * K + k]);
+          p_3_0 = vfmaq_f32(p_3_0, b0, vc); p_3_1 = vfmaq_f32(p_3_1, b1, vc);
+          p_3_2 = vfmaq_f32(p_3_2, b2, vc); p_3_3 = vfmaq_f32(p_3_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+      acc_2_0 = vaddq_f32(acc_2_0, p_2_0); acc_2_1 = vaddq_f32(acc_2_1, p_2_1);
+      acc_2_2 = vaddq_f32(acc_2_2, p_2_2); acc_2_3 = vaddq_f32(acc_2_3, p_2_3);
+      acc_3_0 = vaddq_f32(acc_3_0, p_3_0); acc_3_1 = vaddq_f32(acc_3_1, p_3_1);
+      acc_3_2 = vaddq_f32(acc_3_2, p_3_2); acc_3_3 = vaddq_f32(acc_3_3, p_3_3);
+    }
+    {
+      float32x4_t p_0_0 = vdupq_n_f32(0.0f), p_0_1 = vdupq_n_f32(0.0f), p_0_2 = vdupq_n_f32(0.0f), p_0_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_1_0 = vdupq_n_f32(0.0f), p_1_1 = vdupq_n_f32(0.0f), p_1_2 = vdupq_n_f32(0.0f), p_1_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_2_0 = vdupq_n_f32(0.0f), p_2_1 = vdupq_n_f32(0.0f), p_2_2 = vdupq_n_f32(0.0f), p_2_3 = vdupq_n_f32(0.0f);
+      float32x4_t p_3_0 = vdupq_n_f32(0.0f), p_3_1 = vdupq_n_f32(0.0f), p_3_2 = vdupq_n_f32(0.0f), p_3_3 = vdupq_n_f32(0.0f);
+      const float* Bp = B + 3 * sB + n0;
+      for (size_t k = 0; k < K; ++k) {
+        const float* br = Bp + k * N;
+        const float32x4_t b0 = vld1q_f32(br + 0), b1 = vld1q_f32(br + 4), b2 = vld1q_f32(br + 8), b3 = vld1q_f32(br + 12);
+        { const float32x4_t vc = vdupq_n_f32(-x[3 * K + k]);
+          p_0_0 = vfmaq_f32(p_0_0, b0, vc); p_0_1 = vfmaq_f32(p_0_1, b1, vc);
+          p_0_2 = vfmaq_f32(p_0_2, b2, vc); p_0_3 = vfmaq_f32(p_0_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[2 * K + k]);
+          p_1_0 = vfmaq_f32(p_1_0, b0, vc); p_1_1 = vfmaq_f32(p_1_1, b1, vc);
+          p_1_2 = vfmaq_f32(p_1_2, b2, vc); p_1_3 = vfmaq_f32(p_1_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(-x[1 * K + k]);
+          p_2_0 = vfmaq_f32(p_2_0, b0, vc); p_2_1 = vfmaq_f32(p_2_1, b1, vc);
+          p_2_2 = vfmaq_f32(p_2_2, b2, vc); p_2_3 = vfmaq_f32(p_2_3, b3, vc); }
+        { const float32x4_t vc = vdupq_n_f32(x[0 * K + k]);
+          p_3_0 = vfmaq_f32(p_3_0, b0, vc); p_3_1 = vfmaq_f32(p_3_1, b1, vc);
+          p_3_2 = vfmaq_f32(p_3_2, b2, vc); p_3_3 = vfmaq_f32(p_3_3, b3, vc); }
+      }
+      acc_0_0 = vaddq_f32(acc_0_0, p_0_0); acc_0_1 = vaddq_f32(acc_0_1, p_0_1);
+      acc_0_2 = vaddq_f32(acc_0_2, p_0_2); acc_0_3 = vaddq_f32(acc_0_3, p_0_3);
+      acc_1_0 = vaddq_f32(acc_1_0, p_1_0); acc_1_1 = vaddq_f32(acc_1_1, p_1_1);
+      acc_1_2 = vaddq_f32(acc_1_2, p_1_2); acc_1_3 = vaddq_f32(acc_1_3, p_1_3);
+      acc_2_0 = vaddq_f32(acc_2_0, p_2_0); acc_2_1 = vaddq_f32(acc_2_1, p_2_1);
+      acc_2_2 = vaddq_f32(acc_2_2, p_2_2); acc_2_3 = vaddq_f32(acc_2_3, p_2_3);
+      acc_3_0 = vaddq_f32(acc_3_0, p_3_0); acc_3_1 = vaddq_f32(acc_3_1, p_3_1);
+      acc_3_2 = vaddq_f32(acc_3_2, p_3_2); acc_3_3 = vaddq_f32(acc_3_3, p_3_3);
+    }
+    const float32x4_t va = vdupq_n_f32(alpha), vb = vdupq_n_f32(beta);
+    if (beta == 0.0f) {
+      { float* yp = y + 0 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_0_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_0_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_0_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_0_3, va)); }
+      { float* yp = y + 1 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_1_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_1_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_1_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_1_3, va)); }
+      { float* yp = y + 2 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_2_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_2_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_2_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_2_3, va)); }
+      { float* yp = y + 3 * N + n0; vst1q_f32(yp+0, vmulq_f32(acc_3_0, va)); vst1q_f32(yp+4, vmulq_f32(acc_3_1, va)); vst1q_f32(yp+8, vmulq_f32(acc_3_2, va)); vst1q_f32(yp+12, vmulq_f32(acc_3_3, va)); }
+    } else {
+      { float* yp = y + 0 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_0_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_0_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_0_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_0_3, va)); }
+      { float* yp = y + 1 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_1_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_1_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_1_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_1_3, va)); }
+      { float* yp = y + 2 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_2_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_2_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_2_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_2_3, va)); }
+      { float* yp = y + 3 * N + n0; vst1q_f32(yp+0, vfmaq_f32(vmulq_f32(vld1q_f32(yp+0), vb), acc_3_0, va)); vst1q_f32(yp+4, vfmaq_f32(vmulq_f32(vld1q_f32(yp+4), vb), acc_3_1, va)); vst1q_f32(yp+8, vfmaq_f32(vmulq_f32(vld1q_f32(yp+8), vb), acc_3_2, va)); vst1q_f32(yp+12, vfmaq_f32(vmulq_f32(vld1q_f32(yp+12), vb), acc_3_3, va)); }
+    }
+  }
+#endif
+  for (size_t n = n0; n < n_end; ++n) {
+    float acc[4] = {0.0f};
+    { float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[0 * sB + k * N + n];
+      p_acc[0] += bv * x[0 * K + k];
+      p_acc[1] += bv * x[1 * K + k];
+      p_acc[2] += bv * x[2 * K + k];
+      p_acc[3] += bv * x[3 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[1 * sB + k * N + n];
+      p_acc[0] -= bv * x[1 * K + k];
+      p_acc[1] += bv * x[0 * K + k];
+      p_acc[2] += bv * x[3 * K + k];
+      p_acc[3] -= bv * x[2 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[2 * sB + k * N + n];
+      p_acc[0] -= bv * x[2 * K + k];
+      p_acc[1] -= bv * x[3 * K + k];
+      p_acc[2] += bv * x[0 * K + k];
+      p_acc[3] += bv * x[1 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = B[3 * sB + k * N + n];
+      p_acc[0] -= bv * x[3 * K + k];
+      p_acc[1] += bv * x[2 * K + k];
+      p_acc[2] -= bv * x[1 * K + k];
+      p_acc[3] += bv * x[0 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    for (int ko = 0; ko < 4; ++ko) { float& dst = y[size_t(ko) * N + n]; dst = (beta == 0.0f) ? (alpha * acc[ko]) : (alpha * acc[ko] + beta * dst); }
+  }
+}
+
+inline void wb_gemv_fwd_h_neon(const float* x, const float* B, float* y, const WbGemmParams& p) {
+#if WB_HAS_GCD
+  if (size_t(p.K) * size_t(p.N) >= 160000) {
+    constexpr size_t kChunk = 80; const size_t nt = (p.N + kChunk - 1) / kChunk;
+    struct Ctx { const float* x; const float* B; float* y; WbGemmParams p; size_t c; }; Ctx ctx{x, B, y, p, kChunk};
+    dispatch_apply_f(nt, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx, [](void* raw, size_t tid) { const Ctx* c = static_cast<const Ctx*>(raw); size_t b = tid * c->c; wb_gemv_fwd_h_neon_range(c->x, c->B, c->y, c->p, b, std::min(size_t(c->p.N), b + c->c)); }); return;
+  }
+#endif
+  wb_gemv_fwd_h_neon_range(x, B, y, p, 0, p.N);
+}
+
+inline void wb_gemv_fwd_h_neon_i8(const float* x, const int8_t* B_q8, const float* B_scale, float* y, const WbGemmParams& p) {
+  const size_t N = p.N, K = p.K, sB = K * N; const float alpha = p.alpha, beta = p.beta;
+  for (size_t n = 0; n < N; ++n) {
+    float acc[4] = {0.0f};
+    { const float sc = B_scale[0]; float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[0 * sB + k * N + n]) * sc;
+      p_acc[0] += bv * x[0 * K + k];
+      p_acc[1] += bv * x[1 * K + k];
+      p_acc[2] += bv * x[2 * K + k];
+      p_acc[3] += bv * x[3 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { const float sc = B_scale[1]; float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[1 * sB + k * N + n]) * sc;
+      p_acc[0] -= bv * x[1 * K + k];
+      p_acc[1] += bv * x[0 * K + k];
+      p_acc[2] += bv * x[3 * K + k];
+      p_acc[3] -= bv * x[2 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { const float sc = B_scale[2]; float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[2 * sB + k * N + n]) * sc;
+      p_acc[0] -= bv * x[2 * K + k];
+      p_acc[1] -= bv * x[3 * K + k];
+      p_acc[2] += bv * x[0 * K + k];
+      p_acc[3] += bv * x[1 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    { const float sc = B_scale[3]; float p_acc[4] = {0.0f}; for (size_t k = 0; k < K; ++k) { const float bv = float(B_q8[3 * sB + k * N + n]) * sc;
+      p_acc[0] -= bv * x[3 * K + k];
+      p_acc[1] += bv * x[2 * K + k];
+      p_acc[2] -= bv * x[1 * K + k];
+      p_acc[3] += bv * x[0 * K + k];
+    } for (int ko = 0; ko < 4; ++ko) acc[ko] += p_acc[ko]; }
+    for (int ko = 0; ko < 4; ++ko) { float& dst = y[size_t(ko) * N + n]; dst = (beta == 0.0f) ? (alpha * acc[ko]) : (alpha * acc[ko] + beta * dst); }
+  }
+}
+
+inline void wb_gemm_fwd_h_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  if (p.M == 1) { wb_gemv_fwd_h_neon(A, B, C, p); return; }
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 4 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 1.0f, 0.0f},
+    {1.0f, 0.0f, -1.0f, 0.0f}
+  };
+  static constexpr float V[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, -1.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 1.0f, 1.0f, 0.0f},
+    {0.0f, 1.0f, -1.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 0.0f, 1.0f}
+  };
+  static constexpr float W[8][4] = {
+    {0.0f, 1.0f, 0.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, -1.0f},
+    {-0.5f, -0.5f, 0.5f, 0.5f},
+    {-0.5f, -0.5f, -0.5f, -0.5f},
+    {0.5f, -0.5f, 0.5f, -0.5f},
+    {0.5f, -0.5f, -0.5f, 0.5f}
+  };
+  for (int r = 0; r < 8; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 4; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 4; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, false, false, 1.0f, 0.0f);
+    for (int k = 0; k < 4; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+inline void wb_gemm_bwd_dA_h_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 4 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[8][4] = {
+    {0.0f, 1.0f, 0.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, -1.0f},
+    {-0.5f, -0.5f, 0.5f, 0.5f},
+    {-0.5f, -0.5f, -0.5f, -0.5f},
+    {0.5f, -0.5f, 0.5f, -0.5f},
+    {0.5f, -0.5f, -0.5f, 0.5f}
+  };
+  static constexpr float V[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, -1.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 1.0f, 1.0f, 0.0f},
+    {0.0f, 1.0f, -1.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 0.0f, 1.0f}
+  };
+  static constexpr float W[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 1.0f, 0.0f},
+    {1.0f, 0.0f, -1.0f, 0.0f}
+  };
+  for (int r = 0; r < 8; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 4; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 4; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, false, true, 1.0f, 0.0f);
+    for (int k = 0; k < 4; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+inline void wb_gemm_bwd_dB_h_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const float alpha = p.alpha, beta = p.beta;
+  for (size_t idx = 0; idx < 4 * sC; ++idx) C[idx] = (beta == 0.0f) ? 0.0f : (beta * C[idx]);
+  std::vector<float> Ah(sA), Bh(sB), Ph(sC);
+  static constexpr float U[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, 1.0f},
+    {0.0f, 1.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 1.0f, 0.0f},
+    {1.0f, 0.0f, -1.0f, 0.0f}
+  };
+  static constexpr float V[8][4] = {
+    {0.0f, 1.0f, 0.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, -1.0f},
+    {-0.5f, -0.5f, 0.5f, 0.5f},
+    {-0.5f, -0.5f, -0.5f, -0.5f},
+    {0.5f, -0.5f, 0.5f, -0.5f},
+    {0.5f, -0.5f, -0.5f, 0.5f}
+  };
+  static constexpr float W[8][4] = {
+    {1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, -1.0f},
+    {0.0f, 0.0f, 1.0f, 1.0f},
+    {-1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 1.0f, 1.0f, 0.0f},
+    {0.0f, 1.0f, -1.0f, 0.0f},
+    {1.0f, 0.0f, 0.0f, -1.0f},
+    {1.0f, 0.0f, 0.0f, 1.0f}
+  };
+  for (int r = 0; r < 8; ++r) {
+    std::fill(Ah.begin(), Ah.end(), 0.0f);
+    for (int i = 0; i < 4; ++i) { const float u = U[r][i]; if (u == 0.0f) continue; const float* Ap = A + size_t(i) * sA; for (size_t idx = 0; idx < sA; ++idx) Ah[idx] += u * Ap[idx]; }
+    std::fill(Bh.begin(), Bh.end(), 0.0f);
+    for (int j = 0; j < 4; ++j) { const float v = V[r][j]; if (v == 0.0f) continue; const float* Bp = B + size_t(j) * sB; for (size_t idx = 0; idx < sB; ++idx) Bh[idx] += v * Bp[idx]; }
+    detail::real_gemm_neon(Ah.data(), Bh.data(), Ph.data(), M, N, K, true, false, 1.0f, 0.0f);
+    for (int k = 0; k < 4; ++k) { const float w = alpha * W[r][k]; if (w == 0.0f) continue; float* Cp = C + size_t(k) * sC; for (size_t idx = 0; idx < sC; ++idx) Cp[idx] += w * Ph[idx]; }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Algebra: Cl(3,0) (dim=8, sig=M_2(C))
+// ----------------------------------------------------------------------------
+
+inline void wb_gemm_fwd_cl30_fp64(const double* A, const double* B, double* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sC; ++idx) C[idx] = (beta == 0.0) ? 0.0 : (beta * C[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,0,3,2,5,4,7,6,2,3,0,1,6,7,4,5,3,2,1,0,7,6,5,4,4,5,6,7,0,1,2,3,5,4,7,6,1,0,3,2,6,7,4,5,2,3,0,1,7,6,5,4,3,2,1,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap = A + size_t(nz_i[e]) * sA;
+    const double* Bp = B + size_t(nz_j[e]) * sB;
+    double* Cp = C + size_t(nz_k[e]) * sC;
+    for (size_t m = 0; m < M; ++m)
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * Ap[m * K + k];
+        const double* br = Bp + k * N;
+        double* cr = Cp + m * N;
+        for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];
+      }
+  }
+}
+
+inline void wb_gemm_bwd_dA_cl30_fp64(const double* dC, const double* B, double* dA, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sDC = M * N, sB = K * N, sDA = M * K;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sDA; ++idx) dA[idx] = (beta == 0.0) ? 0.0 : (beta * dA[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,0,3,2,5,4,7,6,2,3,0,1,6,7,4,5,3,2,1,0,7,6,5,4,4,5,6,7,0,1,2,3,5,4,7,6,1,0,3,2,6,7,4,5,2,3,0,1,7,6,5,4,3,2,1,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    const double* Bp  = B  + size_t(nz_j[e]) * sB;
+    double* dAp       = dA + size_t(nz_i[e]) * sDA;
+    for (size_t m = 0; m < M; ++m) {
+      const double* dcr = dCp + m * N; double* dar = dAp + m * K;
+      for (size_t k = 0; k < K; ++k) {
+        const double* br = Bp + k * N; double acc = 0.0;
+        for (size_t n = 0; n < N; ++n) acc += dcr[n] * br[n];
+        dar[k] += sc * acc;
+      }
+    }
+  }
+}
+
+inline void wb_gemm_bwd_dB_cl30_fp64(const double* A, const double* dC, double* dB, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sDC = M * N, sDB = K * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sDB; ++idx) dB[idx] = (beta == 0.0) ? 0.0 : (beta * dB[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,0,3,2,5,4,7,6,2,3,0,1,6,7,4,5,3,2,1,0,7,6,5,4,4,5,6,7,0,1,2,3,5,4,7,6,1,0,3,2,6,7,4,5,2,3,0,1,7,6,5,4,3,2,1,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0,1.0,1.0,-1.0,-1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap  = A  + size_t(nz_i[e]) * sA;
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    double* dBp       = dB + size_t(nz_j[e]) * sDB;
+    for (size_t m = 0; m < M; ++m) {
+      const double* ar = Ap + m * K; const double* dcr = dCp + m * N;
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * ar[k]; double* dbr = dBp + k * N;
+        for (size_t n = 0; n < N; ++n) dbr[n] += av * dcr[n];
+      }
+    }
+  }
+}
+
+inline void wb_pack_cl30_f32(const float* src, float* dst, size_t R, size_t C) {
+  const size_t plane = R * C;
+  for (size_t r = 0; r < R; ++r) {
+    for (size_t c = 0; c < C; ++c) {
+      const size_t pos = r * C + c;
+      const float x0 = src[0 * plane + pos];
+      const float x1 = src[1 * plane + pos];
+      const float x2 = src[2 * plane + pos];
+      const float x3 = src[3 * plane + pos];
+      const float x4 = src[4 * plane + pos];
+      const float x5 = src[5 * plane + pos];
+      const float x6 = src[6 * plane + pos];
+      const float x7 = src[7 * plane + pos];
+      dst[0 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)] = 0.707106781f * x0 - 0.707106781f * x1;
+      dst[0 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)] = -0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5;
+      dst[0 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)] = -0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5;
+      dst[0 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)] = 0.707106781f * x0 + 0.707106781f * x1;
+      dst[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)] = 0.707106781f * x6 - 0.707106781f * x7;
+      dst[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)] = -0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5;
+      dst[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)] = 0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5;
+      dst[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)] = -0.707106781f * x6 - 0.707106781f * x7;
+    }
+  }
+}
+
+inline void wb_unpack_cl30_f32(const float* src, float* dst, size_t R, size_t C, float alpha, float beta) {
+  const size_t plane = R * C;
+  for (size_t r = 0; r < R; ++r) {
+    for (size_t c = 0; c < C; ++c) {
+      const size_t pos = r * C + c;
+      const float y0 = src[0 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)];
+      const float y1 = src[0 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)];
+      const float y2 = src[0 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)];
+      const float y3 = src[0 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)];
+      const float y4 = src[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)];
+      const float y5 = src[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)];
+      const float y6 = src[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)];
+      const float y7 = src[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)];
+      { float& out_v = dst[0 * plane + pos]; const float v = y0 + y3; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[1 * plane + pos]; const float v = -y0 + y3; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[2 * plane + pos]; const float v = -0.999092594f * y1 - 0.999092594f * y2 - 0.0425909362f * y5 + 0.0425909362f * y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[3 * plane + pos]; const float v = 0.999092594f * y1 - 0.999092594f * y2 + 0.0425909362f * y5 + 0.0425909362f * y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[4 * plane + pos]; const float v = -0.0425909362f * y1 - 0.0425909362f * y2 + 0.999092594f * y5 - 0.999092594f * y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[5 * plane + pos]; const float v = 0.0425909362f * y1 - 0.0425909362f * y2 - 0.999092594f * y5 - 0.999092594f * y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[6 * plane + pos]; const float v = y4 - y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[7 * plane + pos]; const float v = -y4 - y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+    }
+  }
+}
+
+inline void wb_gemm_fwd_cl30_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = M, colsA = K;
+  const size_t rowsB = K, colsB = N;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_cl30_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_cl30_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    WbGemmParams bp{uint32_t(M * 2), uint32_t(N * 2), uint32_t(K * 2), 1.0f, 0.0f};
+    wb_gemm_fwd_c_neon(blkA, blkB, blkC, bp);
+  }
+  wb_unpack_cl30_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+inline void wb_gemm_bwd_dA_cl30_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = M, colsA = K;
+  const size_t rowsB = N, colsB = K;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_cl30_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_cl30_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    WbGemmParams bp{uint32_t(M * 2), uint32_t(N * 2), uint32_t(K * 2), 1.0f, 0.0f};
+    wb_gemm_bwd_dA_c_neon(blkA, blkB, blkC, bp);
+  }
+  wb_unpack_cl30_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+inline void wb_gemm_bwd_dB_cl30_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = K, colsA = M;
+  const size_t rowsB = K, colsB = N;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_cl30_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_cl30_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    WbGemmParams bp{uint32_t(M * 2), uint32_t(N * 2), uint32_t(K * 2), 1.0f, 0.0f};
+    wb_gemm_bwd_dB_c_neon(blkA, blkB, blkC, bp);
+  }
+  wb_unpack_cl30_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+// ----------------------------------------------------------------------------
+// Algebra: R[D4] (dim=8, sig=R + R + R + R + M_2(R))
+// ----------------------------------------------------------------------------
+
+inline void wb_gemm_fwd_d4_fp64(const double* A, const double* B, double* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sC; ++idx) C[idx] = (beta == 0.0) ? 0.0 : (beta * C[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,2,3,0,7,4,5,6,2,3,0,1,6,7,4,5,3,0,1,2,5,6,7,4,4,5,6,7,0,1,2,3,5,6,7,4,3,0,1,2,6,7,4,5,2,3,0,1,7,4,5,6,1,2,3,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap = A + size_t(nz_i[e]) * sA;
+    const double* Bp = B + size_t(nz_j[e]) * sB;
+    double* Cp = C + size_t(nz_k[e]) * sC;
+    for (size_t m = 0; m < M; ++m)
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * Ap[m * K + k];
+        const double* br = Bp + k * N;
+        double* cr = Cp + m * N;
+        for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];
+      }
+  }
+}
+
+inline void wb_gemm_bwd_dA_d4_fp64(const double* dC, const double* B, double* dA, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sDC = M * N, sB = K * N, sDA = M * K;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sDA; ++idx) dA[idx] = (beta == 0.0) ? 0.0 : (beta * dA[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,2,3,0,7,4,5,6,2,3,0,1,6,7,4,5,3,0,1,2,5,6,7,4,4,5,6,7,0,1,2,3,5,6,7,4,3,0,1,2,6,7,4,5,2,3,0,1,7,4,5,6,1,2,3,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    const double* Bp  = B  + size_t(nz_j[e]) * sB;
+    double* dAp       = dA + size_t(nz_i[e]) * sDA;
+    for (size_t m = 0; m < M; ++m) {
+      const double* dcr = dCp + m * N; double* dar = dAp + m * K;
+      for (size_t k = 0; k < K; ++k) {
+        const double* br = Bp + k * N; double acc = 0.0;
+        for (size_t n = 0; n < N; ++n) acc += dcr[n] * br[n];
+        dar[k] += sc * acc;
+      }
+    }
+  }
+}
+
+inline void wb_gemm_bwd_dB_d4_fp64(const double* A, const double* dC, double* dB, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sDC = M * N, sDB = K * N;
+  const double alpha = double(p.alpha), beta = double(p.beta);
+  for (size_t idx = 0; idx < 8 * sDB; ++idx) dB[idx] = (beta == 0.0) ? 0.0 : (beta * dB[idx]);
+  static constexpr int nz_i[64] = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7};
+  static constexpr int nz_j[64] = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+  static constexpr int nz_k[64] = {0,1,2,3,4,5,6,7,1,2,3,0,7,4,5,6,2,3,0,1,6,7,4,5,3,0,1,2,5,6,7,4,4,5,6,7,0,1,2,3,5,6,7,4,3,0,1,2,6,7,4,5,2,3,0,1,7,4,5,6,1,2,3,0};
+  static constexpr double nz_v[64] = {1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0};
+  for (size_t e = 0; e < 64; ++e) {
+    const double sc = alpha * nz_v[e];
+    const double* Ap  = A  + size_t(nz_i[e]) * sA;
+    const double* dCp = dC + size_t(nz_k[e]) * sDC;
+    double* dBp       = dB + size_t(nz_j[e]) * sDB;
+    for (size_t m = 0; m < M; ++m) {
+      const double* ar = Ap + m * K; const double* dcr = dCp + m * N;
+      for (size_t k = 0; k < K; ++k) {
+        const double av = sc * ar[k]; double* dbr = dBp + k * N;
+        for (size_t n = 0; n < N; ++n) dbr[n] += av * dcr[n];
+      }
+    }
+  }
+}
+
+inline void wb_pack_d4_f32(const float* src, float* dst, size_t R, size_t C) {
+  const size_t plane = R * C;
+  for (size_t r = 0; r < R; ++r) {
+    for (size_t c = 0; c < C; ++c) {
+      const size_t pos = r * C + c;
+      const float x0 = src[0 * plane + pos];
+      const float x1 = src[1 * plane + pos];
+      const float x2 = src[2 * plane + pos];
+      const float x3 = src[3 * plane + pos];
+      const float x4 = src[4 * plane + pos];
+      const float x5 = src[5 * plane + pos];
+      const float x6 = src[6 * plane + pos];
+      const float x7 = src[7 * plane + pos];
+      dst[0 * plane + pos] = 0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 - 0.353553391f * x4 + 0.353553391f * x5 - 0.353553391f * x6 + 0.353553391f * x7;
+      dst[1 * plane + pos] = 0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 + 0.353553391f * x4 + 0.353553391f * x5 + 0.353553391f * x6 + 0.353553391f * x7;
+      dst[2 * plane + pos] = 0.353553391f * x0 - 0.353553391f * x1 + 0.353553391f * x2 - 0.353553391f * x3 + 0.353553391f * x4 - 0.353553391f * x5 + 0.353553391f * x6 - 0.353553391f * x7;
+      dst[3 * plane + pos] = 0.353553391f * x0 + 0.353553391f * x1 + 0.353553391f * x2 + 0.353553391f * x3 - 0.353553391f * x4 - 0.353553391f * x5 - 0.353553391f * x6 - 0.353553391f * x7;
+      dst[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)] = 0.5f * x0 - 0.5f * x2 - 0.332182725f * x4 + 0.373703943f * x5 + 0.332182725f * x6 - 0.373703943f * x7;
+      dst[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)] = 0.5f * x1 - 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7;
+      dst[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)] = -0.5f * x1 + 0.5f * x3 - 0.373703943f * x4 - 0.332182725f * x5 + 0.373703943f * x6 + 0.332182725f * x7;
+      dst[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)] = 0.5f * x0 - 0.5f * x2 + 0.332182725f * x4 - 0.373703943f * x5 - 0.332182725f * x6 + 0.373703943f * x7;
+    }
+  }
+}
+
+inline void wb_unpack_d4_f32(const float* src, float* dst, size_t R, size_t C, float alpha, float beta) {
+  const size_t plane = R * C;
+  for (size_t r = 0; r < R; ++r) {
+    for (size_t c = 0; c < C; ++c) {
+      const size_t pos = r * C + c;
+      const float y0 = src[0 * plane + pos];
+      const float y1 = src[1 * plane + pos];
+      const float y2 = src[2 * plane + pos];
+      const float y3 = src[3 * plane + pos];
+      const float y4 = src[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 0)];
+      const float y5 = src[4 * plane + (r * 2 + 0) * (C * 2) + (c * 2 + 1)];
+      const float y6 = src[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 0)];
+      const float y7 = src[4 * plane + (r * 2 + 1) * (C * 2) + (c * 2 + 1)];
+      { float& out_v = dst[0 * plane + pos]; const float v = y0 + y1 + y2 + y3 + y4 + y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[1 * plane + pos]; const float v = -y0 + y1 - y2 + y3 + y5 - y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[2 * plane + pos]; const float v = y0 + y1 + y2 + y3 - y4 - y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[3 * plane + pos]; const float v = -y0 + y1 - y2 + y3 - y5 + y6; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[4 * plane + pos]; const float v = -y0 + y1 + y2 - y3 - 0.66436545f * y4 - 0.747407886f * y5 - 0.747407886f * y6 + 0.66436545f * y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[5 * plane + pos]; const float v = y0 + y1 - y2 - y3 + 0.747407886f * y4 - 0.66436545f * y5 - 0.66436545f * y6 - 0.747407886f * y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[6 * plane + pos]; const float v = -y0 + y1 + y2 - y3 + 0.66436545f * y4 + 0.747407886f * y5 + 0.747407886f * y6 - 0.66436545f * y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+      { float& out_v = dst[7 * plane + pos]; const float v = y0 + y1 - y2 - y3 - 0.747407886f * y4 + 0.66436545f * y5 + 0.66436545f * y6 + 0.747407886f * y7; out_v = (beta == 0.0f) ? (alpha * v) : (alpha * v + beta * out_v); }
+    }
+  }
+}
+
+inline void wb_gemm_fwd_d4_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = M, colsA = K;
+  const size_t rowsB = K, colsB = N;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_d4_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_d4_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 1 * pA;
+    const float* blkB = Bp.data() + 1 * pB;
+    float* blkC = Cp.data() + 1 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 2 * pA;
+    const float* blkB = Bp.data() + 2 * pB;
+    float* blkC = Cp.data() + 2 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 3 * pA;
+    const float* blkB = Bp.data() + 3 * pB;
+    float* blkC = Cp.data() + 3 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 4 * pA;
+    const float* blkB = Bp.data() + 4 * pB;
+    float* blkC = Cp.data() + 4 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 2, N * 2, K * 2, false, false, 1.0f, 0.0f);
+  }
+  wb_unpack_d4_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+inline void wb_gemm_bwd_dA_d4_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = M, colsA = K;
+  const size_t rowsB = N, colsB = K;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_d4_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_d4_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, true, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 1 * pA;
+    const float* blkB = Bp.data() + 1 * pB;
+    float* blkC = Cp.data() + 1 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, true, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 2 * pA;
+    const float* blkB = Bp.data() + 2 * pB;
+    float* blkC = Cp.data() + 2 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, true, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 3 * pA;
+    const float* blkB = Bp.data() + 3 * pB;
+    float* blkC = Cp.data() + 3 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, false, true, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 4 * pA;
+    const float* blkB = Bp.data() + 4 * pB;
+    float* blkC = Cp.data() + 4 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 2, N * 2, K * 2, false, true, 1.0f, 0.0f);
+  }
+  wb_unpack_d4_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+inline void wb_gemm_bwd_dB_d4_neon(const float* A, const float* B, float* C, const WbGemmParams& p) {
+  const size_t M = p.M, N = p.N, K = p.K;
+  const size_t rowsA = K, colsA = M;
+  const size_t rowsB = K, colsB = N;
+  std::vector<float> Ap(8 * M * K), Bp(8 * K * N), Cp(8 * M * N, 0.0f);
+  wb_pack_d4_f32(A, Ap.data(), rowsA, colsA);
+  wb_pack_d4_f32(B, Bp.data(), rowsB, colsB);
+  const size_t pA = M * K, pB = K * N, pC = M * N;
+  {
+    const float* blkA = Ap.data() + 0 * pA;
+    const float* blkB = Bp.data() + 0 * pB;
+    float* blkC = Cp.data() + 0 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, true, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 1 * pA;
+    const float* blkB = Bp.data() + 1 * pB;
+    float* blkC = Cp.data() + 1 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, true, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 2 * pA;
+    const float* blkB = Bp.data() + 2 * pB;
+    float* blkC = Cp.data() + 2 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, true, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 3 * pA;
+    const float* blkB = Bp.data() + 3 * pB;
+    float* blkC = Cp.data() + 3 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 1, N * 1, K * 1, true, false, 1.0f, 0.0f);
+  }
+  {
+    const float* blkA = Ap.data() + 4 * pA;
+    const float* blkB = Bp.data() + 4 * pB;
+    float* blkC = Cp.data() + 4 * pC;
+    detail::real_gemm_neon(blkA, blkB, blkC, M * 2, N * 2, K * 2, true, false, 1.0f, 0.0f);
+  }
+  wb_unpack_d4_f32(Cp.data(), C, M, N, p.alpha, p.beta);
+}
+
+}  // namespace wb_cpu

@@ -1,7 +1,7 @@
 # wedderburn-gemm — Architecture Overview
 
 > **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature
-> **Status:** Architecture Specification **`[HYPOTHESIS]`** (implementation starts in Phase 0)
+> **Status:** Stages 0–4 Full 4-Algebra Compiler ($\mathbb{C}, \mathbb{H}, \mathrm{Cl}(3,0), \mathbb{R}[D_4]$ + blind $O(d)$-scrambled GPU proof, FP64 + Multi-Core ARM64 NEON + Apple Metal 3/4, `exports/cirnomars_v0.2/`) & `C4-POLAR` **`[PROVEN]`** (`Exp 001`–`003`); `CirnoMars` Neural Training Ablations (`Exp 020`) **`[HYPOTHESIS]`** (Next: Phase 3)
 
 ---
 
@@ -16,7 +16,7 @@ When a linear operator respects the multiplication law of a $d$-dimensional real
 
 ---
 
-## 2. Four-Stage Compiler Pipeline (`[HYPOTHESIS]`)
+## 2. Four-Stage Compiler Pipeline (`[PROVEN]` — `Exp 001`–`003`)
 
 ```text
 Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k)
