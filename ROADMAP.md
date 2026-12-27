@@ -79,9 +79,9 @@
   4. `[PROVEN]` (`Exp 007`) Exported verified **`exports/cirnomars_v0.5/`** (`MANIFEST.md` + SHA-256s, 100% backward-compatible superset of `v0.4`).
 - **Falsification Gate (`Exp 007`):** `8/8` parity gates PASS (`0` failures), Higham `S^11 x PolarH` `4.12e-04 < 1e-3`, and `1.48× ≥ 1.35×` `QuatH_D2496` `F+B` speedup (`PASS`).
 
-### Phase 5B — Portable NVIDIA CUDA / PTX Backend (`sm_89` / `sm_90` / `sm_120`) (`[HYPOTHESIS]`)
-- **Goal:** Emit standalone zero-dependency `.cu` / `.cuh` kernels (`wmma` / `mma.sync` FP16→FP32 Tensor Cores + FP32) from the exact same Maehara–Murota IR (`C`, `H`, `Cl(3,0)`, `R[D4]`, minimal spinor `Cl(3,0) ↷ C^2`, and `C4-POLAR`), enabling cloud GPU offload for `CirnoMars` flagship training.
-- **Falsification Gate:** Clean compilation (`nvcc --std=c++20`), `C5` parity against FP64 oracle (`< 1e-6` FP32 / `< 2e-3` FP16), and `≥ 1.3×` speedup on wide algebraic projections vs cuBLAS dense baseline.
+### Phase 5B — Portable NVIDIA CUDA / PTX Backend (`sm_70`–`sm_120`) (`[PROVEN]` Codegen & Host-Mock / `[HYPOTHESIS]` NVIDIA Silicon — `Exp 009`)
+- `[PROVEN]` (`Exp 009`, `src/cuda_codegen.hpp`, `wb_compile --cuda`, `tests/test_phase5b_cuda_codegen.cpp`) Zero-dependency `wedderburn_cuda.cuh` emitter (exact `32×32` FP32 tiled + `64×64` `nvcuda::wmma` Tensor Core FP16→FP32 kernels across `C`, `H` `STABLE`/`8M-RM`, `Cl(3,0)`, `R[D4]`, `Cl(3,0) ↷ C^2` spinor, `C4-POLAR`, and Stage 1B radical algebras) verified `-Wall -Wextra -Werror` clean and `7/7 PASS` via C++20 `std::barrier` + WMMA software execution on unaligned `(37×35×19)`.
+- `[HYPOTHESIS]` Real NVIDIA silicon verification & `cuBLAS` dense comparison via `make test-cuda` (`tests/test_cuda_parity.cu`) — ready to run on Google Colab / GCP via [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md).
 
 ### Phase 5C — General Structure-Constant CLI & Radical/PGA Packaging (`[PROVEN]` — `Exp 008`)
 - `[PROVEN]` (`Exp 008`, `src/spec_parser.hpp`, `src/wb_compile.cpp`, `examples/*.wb`) Zero-dependency `.wb` spec parser (`T i j k val`, `clifford p q r`, `cyclic n`), auto-classifying `wb_compile` driver (`--with-radical`, `--spec`), fail-closed rejection (`examples/bad_rx3.wb`), persistent radical weight packs, and fused `Radical + 8M` pack kernels — `11/11` Metal 4 GPU parity PASS (`SplitComplex`, `Cl(2,0)`, `R[C_3]`, `2D PGA Cl(2,0,1)` at **`60.62 Eff TF/s`**, `DH(SE3)` `Persist-V Bat8M` at **`43.65 Eff TF/s`**, `3D PGA Cl(3,0,1)`).

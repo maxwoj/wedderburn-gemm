@@ -22,12 +22,13 @@ TEST_P4     := $(BUILD_DIR)/test_phase4_spinor_v04
 TEST_P4B    := $(BUILD_DIR)/test_phase4b_radical
 TEST_P5A    := $(BUILD_DIR)/test_phase5a_v05
 TEST_P5C    := $(BUILD_DIR)/test_phase5c_cli_radical
+TEST_P5B    := $(BUILD_DIR)/test_phase5b_cuda_codegen
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5c roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -85,6 +86,12 @@ $(BUILD_DIR)/gen_custom/wedderburn_abi.h: $(WB_COMPILE) examples/split_complex.w
 $(TEST_P5C): tests/test_phase5c_cli_radical.mm $(BUILD_DIR)/gen_custom/wedderburn_abi.h $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
+$(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh: $(WB_COMPILE)
+	./$(WB_COMPILE) $(BUILD_DIR)/gen_cuda --all --with-radical --cuda
+
+$(TEST_P5B): tests/test_phase5b_cuda_codegen.cpp $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh $(CODEGEN_HDR) | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -112,10 +119,17 @@ test-phase5a: generate-v05 $(TEST_P5A)
 test-phase5c: $(TEST_P5C)
 	./$(TEST_P5C)
 
+test-phase5b: $(TEST_P5B)
+	./$(TEST_P5B)
+
+test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
+	nvcc -O3 -std=c++20 -arch=native tests/test_cuda_parity.cu -lcublas -o $(BUILD_DIR)/test_cuda_parity
+	./$(BUILD_DIR)/test_cuda_parity
+
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-phase5c test-scrambled-gpu
+test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -13,6 +13,7 @@
 #include "algebra_spec.hpp"
 #include "bilinear_plan.hpp"
 #include "codegen.hpp"
+#include "cuda_codegen.hpp"
 #include "maehara_murota.hpp"
 #include "radical_decomp.hpp"
 #include "spec_parser.hpp"
@@ -38,11 +39,12 @@ static void write_text(const fs::path& p, const std::string& content) {
 
 static void print_usage(const char* prog) {
   std::printf(
-      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--spec <file.wb> ...]\n"
+      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--cuda] [--spec <file.wb> ...]\n"
       "Options:\n"
       "  --mvp            Built-in division leaves only (C, H)\n"
       "  --all            All 4 built-in semisimple algebras (C, H, Cl(3,0), R[D4]) [default if no --spec]\n"
       "  --with-radical   Also compile built-in radical algebras (Dual, DH(SE3), 3D PGA Cl(3,0,1))\n"
+      "  --cuda           Also emit portable zero-dependency NVIDIA CUDA header (wedderburn_cuda.cuh)\n"
       "  --spec <file>    Parse & auto-classify a custom .wb algebra spec (repeatable)\n"
       "  --help           Show this message\n",
       prog);
@@ -53,6 +55,7 @@ int main(int argc, char** argv) {
   bool mvp_only = false;
   bool explicit_all = false;
   bool with_radical = false;
+  bool with_cuda = false;
   std::vector<std::string> spec_files;
 
   for (int i = 1; i < argc; ++i) {
@@ -61,6 +64,7 @@ int main(int argc, char** argv) {
     else if (a == "--mvp") mvp_only = true;
     else if (a == "--all") explicit_all = true;
     else if (a == "--with-radical") with_radical = true;
+    else if (a == "--cuda") with_cuda = true;
     else if (a == "--spec") {
       if (i + 1 >= argc) { std::fprintf(stderr, "Missing file after --spec\n"); return 1; }
       spec_files.push_back(argv[++i]);
@@ -180,8 +184,11 @@ int main(int argc, char** argv) {
   write_text(fs::path(out_dir) / "wedderburn_abi.h", abi_src);
   write_text(fs::path(out_dir) / "wedderburn_cpu.h", cpu_src);
   write_text(fs::path(out_dir) / "wedderburn_kernels.metal", metal_src);
+  if (with_cuda) {
+    write_text(fs::path(out_dir) / "wedderburn_cuda.cuh", wb::cuda_codegen::emit_wedderburn_cuda_cuh(targets, rtargets));
+  }
 
-  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras) -> %s/\n",
-              targets.size(), rtargets.size(), out_dir.c_str());
+  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s) -> %s/\n",
+              targets.size(), rtargets.size(), with_cuda ? " + CUDA" : "", out_dir.c_str());
   return 0;
 }
