@@ -186,6 +186,7 @@ int main(int argc, char** argv) {
   write_text(fs::path(out_dir) / "wedderburn_kernels.metal", metal_src);
   if (with_cuda) {
     write_text(fs::path(out_dir) / "wedderburn_cuda.cuh", wb::cuda_codegen::emit_wedderburn_cuda_cuh(targets, rtargets));
+    write_text(fs::path(out_dir) / "wedderburn_cuda_cublas.cuh", wb::cuda_codegen::emit_wedderburn_cuda_cublas_cuh());
   }
 
   std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s) -> %s/\n",

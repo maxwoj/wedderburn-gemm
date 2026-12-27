@@ -49,16 +49,12 @@ Because `wedderburn-gemm` is a **private repository**, choose **one** of these t
   !git clone https://{token}@github.com/maxwoj/wedderburn-gemm.git
   ```
 
-### Step 4: Compile & Run Phase 5B CUDA Verification + cuBLAS Benchmark (Cell 3)
+### Step 4: Compile & Run Phase 5B CUDA Verification + cuBLAS & `CirnoMars K=4` Benchmarks (Cell 3)
 ```bash
 %cd /content/wedderburn-gemm
-!mkdir -p build
-!g++ -std=c++20 -O3 -o build/wb_compile src/wb_compile.cpp
-!./build/wb_compile build/gen_cuda --all --with-radical --cuda
-!nvcc -O3 -std=c++20 -arch=native tests/test_cuda_parity.cu -lcublas -o build/test_cuda_parity
-!./build/test_cuda_parity
+!./tools/run_cuda_bench.sh
 ```
-*(If `nvcc` complains about `-arch=native` on an older CUDA 11.x image, replace `-arch=native` with `-arch=sm_75` for T4, `-arch=sm_89` for L4, `-arch=sm_80` for A100, or `-arch=sm_90` for H100.)*
+*(The one-command script auto-detects your GPU's `sm_XX` compute capability via `nvidia-smi`, builds `wb_compile`, generates `build/gen_cuda/` (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh`), compiles `tests/test_cuda_parity.cu` with `-lcublas`, and runs all parity gates, On-GPU `C4-POLAR` `PolarNS5`, `BT=4096, D=2048` Roofline, and `CirnoMars K=4` `QuatH_D2496` & `Spinor_D1824` benchmarks!)*
 
 ### Step 5: Disconnect When Done
 Menu **Runtime → Disconnect and delete runtime** so you don't burn compute units!
@@ -120,8 +116,7 @@ Inside the VM:
 nvidia-smi
 mkdir -p ~/wedderburn-gemm && unzip -q ~/wedderburn-gemm.zip -d ~/wedderburn-gemm
 cd ~/wedderburn-gemm
-make build/wb_compile CXX=g++
-make test-cuda
+./tools/run_cuda_bench.sh
 ```
 
 ### Step 5: ALWAYS Stop or Delete the VM When Done!
