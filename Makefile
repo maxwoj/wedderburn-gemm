@@ -10,6 +10,7 @@ EXPORT_V01  := exports/cirnomars_v0.1
 EXPORT_V02  := exports/cirnomars_v0.2
 EXPORT_V03  := exports/cirnomars_v0.3
 EXPORT_V04  := exports/cirnomars_v0.4
+EXPORT_V05  := exports/cirnomars_v0.5
 TEST_P0     := $(BUILD_DIR)/test_phase0_wedderburn
 WB_COMPILE  := $(BUILD_DIR)/wb_compile
 ROOFLINE    := $(BUILD_DIR)/roofline_metal
@@ -19,12 +20,13 @@ TEST_SCRAM  := $(BUILD_DIR)/test_scrambled_gpu
 TEST_P3     := $(BUILD_DIR)/test_phase3_v03
 TEST_P4     := $(BUILD_DIR)/test_phase4_spinor_v04
 TEST_P4B    := $(BUILD_DIR)/test_phase4b_radical
+TEST_P5A    := $(BUILD_DIR)/test_phase5a_v05
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
 CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -49,6 +51,9 @@ generate-v03: $(WB_COMPILE)
 generate-v04: $(WB_COMPILE)
 	./$(WB_COMPILE) $(EXPORT_V04) --all
 
+generate-v05: $(WB_COMPILE)
+	./$(WB_COMPILE) $(EXPORT_V05) --all
+
 $(ROOFLINE): benchmarks/roofline_metal.mm | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
@@ -68,6 +73,9 @@ $(TEST_P4): tests/test_phase4_spinor_v04.mm $(EXPORT_V04)/wedderburn_abi.h $(EXP
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
 $(TEST_P4B): tests/test_phase4b_radical.mm $(CODEGEN_HDR) | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
+$(TEST_P5A): tests/test_phase5a_v05.mm $(EXPORT_V05)/wedderburn_abi.h $(EXPORT_V05)/wedderburn_cpu.h $(EXPORT_V05)/wedderburn_kernels.metal $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
 test-phase0: $(TEST_P0)
@@ -91,10 +99,13 @@ test-phase4: generate-v04 $(TEST_P4)
 test-phase4b: $(TEST_P4B)
 	./$(TEST_P4B)
 
+test-phase5a: generate-v05 $(TEST_P5A)
+	./$(TEST_P5A)
+
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4 test-phase4b test-scrambled-gpu
+test: test-phase0 test-phase4b test-phase5a test-scrambled-gpu
 
 clean:
 	rm -rf $(BUILD_DIR)

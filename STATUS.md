@@ -1,25 +1,25 @@
 # `wedderburn-gemm` — Producer Status & CirnoMars Sync Dashboard
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
-> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** / **`v0.2`** / **`v0.3`** / **`v0.4`** minimal spinor-module superset)
-> **Last Updated:** `2026-12-27 20:48 CET`
+> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.5`** superset)
+> **Last Updated:** `2026-12-27 21:12 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 4B (branch `phase4b-radical`) — Bremner Non-Semisimple Radical Quotient & Orthogonal Skew-Dual Compiler (`Dual`, `DH(SE3)`, `3D PGA Cl(3,0,1)`) `[PROVEN]` (`Exp 006`)!**
-  - Automatically extracts square-zero radicals $\mathrm{Rad}(\mathcal{A}) = \ker(\mathrm{Tr}(L_i L_j))$, splits the semisimple quotient $\mathcal{S} = \mathcal{A}/\mathcal{N}$ via Maehara–Murota, solves for an exact orthogonal free-module generator $J \in O(s)$ and skew automorphism $\tau \in O(s)$, and lowers to **3 $\mathcal{S}$-GEMMs** on Metal 4 (`6/6` Stage 1B + fail-closed `R[x]/(x^3)` + `14/14` GPU parity PASS, `0` failures, including blind $O(16)$-scrambled `Cl(3,0,1)_rot`).
-  - Apple M5 Pro `1024^3` Metal 4 hits **`66.09 Eff TF/s`** on **3D PGA `Cl(3,0,1)`** (`8.319 ms`, `81%` ALU, **`2.17×` HW FP16 peak**, **`16×` weight compression!**) and **`37.29 Eff TF/s`** on **Dual Quaternions `DH(SE3)`** (`min_f16` `24M`, `3.686 ms`, `8×` weight compression).
-- **Previous Phase (`Exp 005`, merged to `main` `d148feb`, `[PROVEN]`):** **Phase 4A (`v0.4`) — Minimal Left Spinor-Module Action ($\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2 \cong \mathbb{R}^4$)** with `float4`/`half2` $S^3$ bridges, single-pass `wb_phi_pack_cl30_*`, and exact `C4-POLAR-SPINOR` ($s_0 = 2\|W\|_F$, `0` failures).
-- **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main` `d148feb`):**
-  - **`exports/cirnomars_v0.4/`** *(superset of `v0.3` adding minimal spinor-module $\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2$!)*:
-    - `wedderburn_abi.h` — SHA-256 `f96c48dfbe607d57c09311a15cc50f9916e860352842cbb956da0351456b5705`
+- **Active Phase:** **Phase 5A (`v0.5`, branch `phase5a-v05`) — Vectorized `RM ↔ Howell–Lafon 8M / Gauss 3M` & Zero-`Q_hat` Epilogue-Fused Metal 4 `QuatH` `[PROVEN]` (`Exp 007`)!**
+  - Targets `CirnoMars Exp 020b/020c`'s #1 remaining bottleneck (`QuatH_D2496` `F+B`): vectorized `float4`/`half4` `RM_Split ↔ 8M` bridges (`50.1 ms` vs `88.7 ms` scalar), persistent `V_hat` weight cache shared across `fwd` + `bwd_dA`, and zero-`Q_hat` `32×64` epilogue-fused Direct-RM Metal 4 kernels (`8/8` unaligned `103×99×19` parity gates PASS, `0` failures).
+  - **Higham Safety Verified:** `8M FP16` achieves `relL2 = 4.12e-04` (`imag = 4.10e-04`) on realistic `CirnoMars` $S^{11} \times \mathrm{PolarNS5}(\mathbb{H})$ inputs (vs `16M`'s `2.95e-04`).
+  - **M5 Pro `QuatH_D2496` (`15.83 MiB` SRAM flagship, `K=4` ticks, all 8 projections `F+B`):** **`Hyb8M` hits `327.3 ms` — `1.48×` faster than `v0.4` `16M` (`483.9 ms`, `-156.6 ms` saved!) and `1.06×` faster than `Dense_D2496` (`348.0 ms`) with `4×` fewer weights!**
+- **Latest Exported Bundles for `CirnoMars`:**
+  - **`exports/cirnomars_v0.5/`** *(on branch `phase5a-v05` — 100% backward-compatible superset of `v0.4` adding vectorized `8M`/`3M` bridges + zero-`Q_hat` fused Direct-RM `QuatH`!)*:
+    - `wedderburn_abi.h` — SHA-256 `f4e7fa3e40c2de1f7db5d306a18bd3b7bc14df0df1bf7734e74c3a9a9c23536f`
     - `wedderburn_cpu.h` — SHA-256 `54dc839a69f2c48f1d0bc9136cc307e113d0fb4548a26d9e2fc0d175bb3b1f59`
-    - `wedderburn_kernels.metal` — SHA-256 `7123a3de4d9f135145dca3fc25ca9a9cccfe6823f89a0baeb6d0c379d9ad69d7`
-    - [MANIFEST.md](./exports/cirnomars_v0.4/MANIFEST.md)
-  - **`exports/cirnomars_v0.3/`** *(100% of `CirnoMars` Section 8 wishlist: bridges, inline dispatch helpers, GPU Metal 4 `C4-POLAR` `PolarNS5`, persistent `M_2(C)`)*
-  - **`exports/cirnomars_v0.2/`** & **`exports/cirnomars_v0.1/`** *(locked, untouched)*
+    - `wedderburn_kernels.metal` — SHA-256 `199f6431ea4f5098137fcb66fb12f4bf5fa513c6743468da215a45f5841ef4f2`
+    - [MANIFEST.md](./exports/cirnomars_v0.5/MANIFEST.md)
+  - **`exports/cirnomars_v0.4/`** *(integrated into `CirnoMars Exp 020c` `a2cad0b`: `16/16 PASS`, `18.1×` `Opt` speedup, `Spinor_D528` beats Dense!)*
+  - **`exports/cirnomars_v0.1/`–`v0.3/`** *(locked, untouched)*
 
 ---
 
@@ -38,8 +38,9 @@
 | **`C4-POLAR`** | Orthogonal Wedderburn block-independence of `PolarNS5` (`4×–42.7×` FLOP cut) | **`[PROVEN]`** | [Exp 001](./research/experiments/001-phase0-fp64-wedderburn.md) (FP64) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md) (**On-GPU Metal 4 + NEON**: `16/16 PASS`, `33.5×–48.3×` faster than CPU, **`2.66×–25.31×` faster than Dense M4**!) |
 | **`C5`** | Numerical gates: FP64 `< 1e-12`, FP32 `< 1e-6`, FP16→FP32 `< 2e-3`, dot + FD | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md) (`30/30 PASS`) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md) (`24/24 PASS`, `0` failures) |
 | **`C6`** | Apple M5 Pro roofline: `≤ 5%` WtBW + beat dense on `CirnoMars` shapes | **`[PROVEN]`** | [Exp 003](./research/experiments/003-phase2b-all-algebras.md) & [Exp 004](./research/experiments/004-phase3-v03-bridges-polar-gpu.md): WtBW `0.15%–4.5%`; Persistent $M_2(\mathbb{C})$ `Cl(3,0)` beats Dense M4 FP16 at **ALL** `CirnoMars` widths (`D=1344`: `1.30×`, `1344→2688`: `1.45×`, `D=2688`: `1.83×`) with `8×` fewer weights! |
-| **`C7`** | Export drop-in bundles `exports/cirnomars_v0.1/`–`v0.4/` + SHA-256 `MANIFEST.md` | **`[PROVEN]`** | [v0.1](./exports/cirnomars_v0.1/MANIFEST.md), [v0.2](./exports/cirnomars_v0.2/MANIFEST.md), [v0.3](./exports/cirnomars_v0.3/MANIFEST.md), & [v0.4 MANIFEST](./exports/cirnomars_v0.4/MANIFEST.md) |
+| **`C7`** | Export drop-in bundles `exports/cirnomars_v0.1/`–`v0.5/` + SHA-256 `MANIFEST.md` | **`[PROVEN]`** | [v0.1](./exports/cirnomars_v0.1/MANIFEST.md) – [v0.4](./exports/cirnomars_v0.4/MANIFEST.md) & [v0.5 MANIFEST](./exports/cirnomars_v0.5/MANIFEST.md) |
 | **`Phase 4B`** | Bremner non-semisimple radical quotient (`Dual`, `DH(SE3)`, `3D PGA Cl(3,0,1)`) | **`[PROVEN]`** | [Exp 006](./research/experiments/006-phase4b-bremner-radical-pga.md): `6/6` Stage 1B + `14/14` GPU parity PASS (incl. blind $O(16)$-scrambled `Cl(3,0,1)_rot`), **`66.09 Eff TF/s`** on `3D PGA` (`16×` wt cut) & **`37.29 Eff TF/s`** on `DH(SE3)` |
+| **`Phase 5A`** | `v0.5` Fused `RM ↔ Howell–Lafon 8M` & Zero-`Q_hat` `QuatH` (`Hyb8M`) | **`[PROVEN]`** | [Exp 007](./research/experiments/007-phase5a-v05-fused-8m-quath.md): `8/8` parity PASS, Higham $S^{11} \times \mathrm{Polar}(\mathbb{H})$ `4.12e-04`, **`1.48×` faster `QuatH_D2496` `F+B`** (`327.3` vs `483.9 ms`, beats `Dense_D2496`!) |
 
 ---
 

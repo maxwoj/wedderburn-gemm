@@ -315,6 +315,255 @@ inline void emit_m4_recombine_kernel(std::ostringstream& out,
   out << "}\n\n";
 }
 
+// v0.5 Single-Pass Vectorized (float4 -> half4/float4) Fused Row-Major [M, d*K_a] -> MIN_MUL [rank, M, K_a]
+inline void emit_m4_rm_to_minmul_kernel(std::ostringstream& out,
+                                       const std::string& fn_name,
+                                       const std::string& dst_type,
+                                       int d, int rank,
+                                       const Mat& M_lin) {
+  const std::string dst4 = dst_type + "4";
+  out << "kernel void " << fn_name << "(\n"
+      << "    device const float* src [[buffer(0)]],\n"
+      << "    device " << dst_type << "* dst [[buffer(1)]],\n"
+      << "    constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint c0 = gid.x * 4u, r = gid.y;\n"
+      << "  if (r >= p.M || c0 >= p.K_a) return;\n"
+      << "  const ulong plane = ulong(p.M) * ulong(p.K_a);\n"
+      << "  if ((p.K_a & 3u) == 0u) {\n"
+      << "    const ulong vpos = (ulong(r) * ulong(p.K_a) + ulong(c0)) >> 2;\n"
+      << "    const ulong vplane = plane >> 2;\n"
+      << "    const ulong vKa = ulong(p.K_a) >> 2;\n"
+      << "    const ulong vrm = ulong(r) * (vKa * " << d << "UL) + ulong(gid.x);\n"
+      << "    device const float4* src4 = (device const float4*)src;\n"
+      << "    device " << dst4 << "* dst4 = (device " << dst4 << "*)dst;\n";
+  for (int i = 0; i < d; ++i) {
+    out << "    const float4 s" << i << " = src4[vrm + " << i << "UL * vKa];\n";
+  }
+  for (int k = 0; k < rank; ++k) {
+    std::string expr = emit_lincomb_expr(M_lin, k, d, "s", "");
+    out << "    dst4[" << k << "UL * vplane + vpos] = " << dst4 << "(" << expr << ");\n";
+  }
+  out << "    return;\n"
+      << "  }\n"
+      << "  for (uint j = 0; j < 4u; ++j) {\n"
+      << "    const uint c = c0 + j;\n"
+      << "    if (c >= p.K_a) break;\n"
+      << "    const ulong pos = ulong(r) * ulong(p.K_a) + ulong(c);\n"
+      << "    const ulong rm_base = ulong(r) * (ulong(p.K_a) * " << d << "UL) + ulong(c);\n";
+  for (int i = 0; i < d; ++i) {
+    out << "    const float s" << i << " = src[rm_base + " << i << "UL * ulong(p.K_a)];\n";
+  }
+  for (int k = 0; k < rank; ++k) {
+    std::string expr = emit_lincomb_expr(M_lin, k, d, "s", "");
+    out << "    dst[" << k << "UL * plane + pos] = " << dst_type << "(" << expr << ");\n";
+  }
+  out << "  }\n"
+      << "}\n\n";
+}
+
+// v0.5 Single-Pass SoA FP32 [d, K_a, N_a] -> MIN_MUL FP16 [rank, K_a, N_a] (Persistent Weight Cache!)
+inline void emit_m4_soa_to_minmul_f32_to_f16_kernel(std::ostringstream& out,
+                                                    const std::string& fn_name,
+                                                    int d, int rank,
+                                                    const Mat& M_lin) {
+  out << "kernel void " << fn_name << "(\n"
+      << "    device const float* src [[buffer(0)]],\n"
+      << "    device half* dst [[buffer(1)]],\n"
+      << "    constant uint32_t& plane_elems [[buffer(2)]],\n"
+      << "    uint gid [[thread_position_in_grid]]) {\n"
+      << "  if (gid >= plane_elems) return;\n"
+      << "  const ulong stride = ulong(plane_elems);\n";
+  for (int i = 0; i < d; ++i) {
+    out << "  const float s" << i << " = src[" << i << "UL * stride + ulong(gid)];\n";
+  }
+  for (int k = 0; k < rank; ++k) {
+    std::string expr = emit_lincomb_expr(M_lin, k, d, "s", "");
+    out << "  dst[" << k << "UL * stride + ulong(gid)] = half(" << expr << ");\n";
+  }
+  out << "}\n\n";
+}
+
+// v0.5 Single-Pass Vectorized (float4) Fused MIN_MUL Planes [rank, M, N_a] -> Row-Major [M, d*N_a]
+inline void emit_m4_minmul_to_rm_kernel(std::ostringstream& out,
+                                        const std::string& fn_name,
+                                        int d, int rank,
+                                        const Mat& W_eff) {
+  Mat W_T = W_eff.transpose();
+  out << "kernel void " << fn_name << "(\n"
+      << "    device const float* Q_hat [[buffer(0)]],\n"
+      << "    device float* dst [[buffer(1)]],\n"
+      << "    constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint c0 = gid.x * 4u, r = gid.y;\n"
+      << "  if (r >= p.M || c0 >= p.K_a) return;\n"
+      << "  const ulong plane = ulong(p.M) * ulong(p.K_a);\n"
+      << "  if ((p.K_a & 3u) == 0u) {\n"
+      << "    const ulong vpos = (ulong(r) * ulong(p.K_a) + ulong(c0)) >> 2;\n"
+      << "    const ulong vplane = plane >> 2;\n"
+      << "    const ulong vKa = ulong(p.K_a) >> 2;\n"
+      << "    const ulong vrm = ulong(r) * (vKa * " << d << "UL) + ulong(gid.x);\n"
+      << "    device const float4* qp4 = (device const float4*)Q_hat;\n"
+      << "    device float4* dst4 = (device float4*)dst;\n";
+  for (int k = 0; k < rank; ++k) {
+    out << "    const float4 q" << k << " = qp4[" << k << "UL * vplane + vpos];\n";
+  }
+  for (int i = 0; i < d; ++i) {
+    std::string expr = emit_lincomb_expr(W_T, i, rank, "q", "");
+    out << "    {\n"
+        << "      const ulong off = vrm + " << i << "UL * vKa;\n"
+        << "      const float4 v = " << expr << ";\n"
+        << "      dst4[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst4[off]);\n"
+        << "    }\n";
+  }
+  out << "    return;\n"
+      << "  }\n"
+      << "  for (uint j = 0; j < 4u; ++j) {\n"
+      << "    const uint c = c0 + j;\n"
+      << "    if (c >= p.K_a) break;\n"
+      << "    const ulong pos = ulong(r) * ulong(p.K_a) + ulong(c);\n"
+      << "    const ulong rm_base = ulong(r) * (ulong(p.K_a) * " << d << "UL) + ulong(c);\n";
+  for (int k = 0; k < rank; ++k) {
+    out << "    const float q" << k << " = Q_hat[" << k << "UL * plane + pos];\n";
+  }
+  for (int i = 0; i < d; ++i) {
+    std::string expr = emit_lincomb_expr(W_T, i, rank, "q", "");
+    out << "    {\n"
+        << "      const ulong off = rm_base + " << i << "UL * ulong(p.K_a);\n"
+        << "      const float v = " << expr << ";\n"
+        << "      dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);\n"
+        << "    }\n";
+  }
+  out << "  }\n"
+      << "}\n\n";
+}
+
+// v0.5 ZERO-Q_hat Epilogue-Fused Metal 4 MIN_MUL Kernel (32x64 tile, 4 simdgroups = 128 threads):
+// Loops r=0..rank-1 computing ONLY rank matmuls (8M for H, 3M for C), accumulates into d in-register
+// cooperative tensors c_0..c_{d-1}, and stores directly to SoA [d, M, N] OR Row-Major [M, d*N]!
+inline void emit_m4_minmul_fused_kernel(std::ostringstream& out,
+                                        const std::string& fn_name,
+                                        const std::string& in_type,
+                                        int d, int rank,
+                                        bool transA, bool transB,
+                                        const Mat& W_eff,
+                                        bool rm_output) {
+  out << "kernel void " << fn_name << "(\n"
+      << "    device " << in_type << "* A_hat [[buffer(0)]],\n"
+      << "    device " << in_type << "* B_hat [[buffer(1)]],\n"
+      << "    device float* C [[buffer(2)]],\n"
+      << "    constant WbGemmParams& p [[buffer(3)]],\n"
+      << "    uint2 tgid [[threadgroup_position_in_grid]]";
+  if (rm_output) {
+    out << ",\n    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+        << "    uint lane [[thread_index_in_simdgroup]]";
+  }
+  out << ") {\n"
+      << "  const int M = int(p.M), N = int(p.N), K = int(p.K);\n"
+      << "  const int row0 = int(tgid.y) * WB_M4_FUSED_BM;\n"
+      << "  const int col0 = int(tgid.x) * WB_M4_FUSED_BN;\n"
+      << "  if (row0 >= M || col0 >= N) return;\n"
+      << "  const ulong strideA = ulong(M) * ulong(K);\n"
+      << "  const ulong strideB = ulong(K) * ulong(N);\n";
+  if (!rm_output) {
+    out << "  const ulong strideC = ulong(M) * ulong(N);\n";
+  }
+  out << "  constexpr auto desc = matmul2d_descriptor(\n"
+      << "      WB_M4_FUSED_BM, WB_M4_FUSED_BN, static_cast<int>(dynamic_extent), "
+      << (transA ? "true" : "false") << ", " << (transB ? "true" : "false")
+      << ", false, matmul2d_descriptor::mode::multiply);\n"
+      << "  matmul2d<desc, execution_simdgroups<4>> op;\n"
+      << "  auto mkA = [&](int comp) {\n"
+      << "    auto t = tensor<device " << in_type << ", dextents<int32_t, 2>, tensor_inline>(\n"
+      << "        A_hat + ulong(comp) * strideA, dextents<int32_t, 2>(" << (transA ? "M, K" : "K, M") << "));\n"
+      << "    return " << (transA ? "t.slice(row0, 0)" : "t.slice(0, row0)") << ";\n"
+      << "  };\n"
+      << "  auto mkB = [&](int comp) {\n"
+      << "    auto t = tensor<device " << in_type << ", dextents<int32_t, 2>, tensor_inline>(\n"
+      << "        B_hat + ulong(comp) * strideB, dextents<int32_t, 2>(" << (transB ? "K, N" : "N, K") << "));\n"
+      << "    return " << (transB ? "t.slice(0, col0)" : "t.slice(col0, 0)") << ";\n"
+      << "  };\n"
+      << "  auto sA0 = mkA(0);\n"
+      << "  auto sB0 = mkB(0);\n"
+      << "  auto q = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();\n";
+  for (int k = 0; k < d; ++k) {
+    out << "  auto c" << k << " = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();\n";
+  }
+  std::vector<bool> initialized(d, false);
+  for (int r = 0; r < rank; ++r) {
+    out << "  {\n"
+        << "    auto sA = mkA(" << r << "); auto sB = mkB(" << r << ");\n"
+        << "    op.run(sA, sB, q);\n"
+        << "    #pragma clang loop unroll(full)\n"
+        << "    for (uint16_t i = 0; i < q.get_capacity(); ++i) {\n"
+        << "      if (q.is_valid_element(i)) {\n"
+        << "        const float qv = q[i];\n";
+    for (int k = 0; k < d; ++k) {
+      double w = W_eff(r, k);
+      if (std::abs(w) < 1e-12) continue;
+      std::string term;
+      if (std::abs(w - 1.0) < 1e-12)       term = "qv";
+      else if (std::abs(w + 1.0) < 1e-12)  term = "-qv";
+      else                                 term = fmt_f(w) + " * qv";
+      if (!initialized[k]) {
+        out << "        c" << k << "[i] = " << term << ";\n";
+        initialized[k] = true;
+      } else if (std::abs(w + 1.0) < 1e-12) {
+        out << "        c" << k << "[i] -= qv;\n";
+      } else {
+        out << "        c" << k << "[i] += " << term << ";\n";
+      }
+    }
+    out << "      }\n"
+        << "    }\n"
+        << "  }\n";
+  }
+  if (rm_output) {
+    out << "  threadgroup float sTile[WB_M4_FUSED_BM * WB_M4_FUSED_BN];\n"
+        << "  auto tTile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(\n"
+        << "      sTile, dextents<int32_t, 2>(WB_M4_FUSED_BN, WB_M4_FUSED_BM));\n"
+        << "  const int tid = int(sg_id) * 32 + int(lane);\n";
+    for (int k = 0; k < d; ++k) {
+      out << "  c" << k << ".store(tTile);\n"
+          << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+          << "  #pragma unroll\n"
+          << "  for (int step = 0; step < 16; ++step) {\n"
+          << "    const int idx = tid + step * 128;\n"
+          << "    const int lr = idx >> 6, lc = idx & 63;\n"
+          << "    const int gr = row0 + lr, gc = col0 + lc;\n"
+          << "    if (gr < M && gc < N) {\n"
+          << "      const ulong off = ulong(gr) * (ulong(N) * " << d << "UL) + " << k << "UL * ulong(N) + ulong(gc);\n"
+          << "      const float v = sTile[idx];\n"
+          << "      C[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * C[off]);\n"
+          << "    }\n"
+          << "  }\n";
+      if (k + 1 < d) out << "  threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    }
+  } else {
+    for (int k = 0; k < d; ++k) {
+      out << "  {\n"
+          << "    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(\n"
+          << "        C + " << k << "UL * strideC, dextents<int32_t, 2>(N, M));\n"
+          << "    auto sC = tC.slice(col0, row0);\n"
+          << "    if (p.beta == 0.0f) {\n"
+          << "      if (p.alpha != 1.0f) {\n"
+          << "        #pragma clang loop unroll(full)\n"
+          << "        for (uint16_t i = 0; i < c" << k << ".get_capacity(); ++i)\n"
+          << "          if (c" << k << ".is_valid_element(i)) c" << k << "[i] *= p.alpha;\n"
+          << "      }\n"
+          << "    } else {\n"
+          << "      q.load(sC);\n"
+          << "      #pragma clang loop unroll(full)\n"
+          << "      for (uint16_t i = 0; i < c" << k << ".get_capacity(); ++i)\n"
+          << "        if (c" << k << ".is_valid_element(i)) c" << k << "[i] = p.alpha * c" << k << "[i] + p.beta * q[i];\n"
+          << "    }\n"
+          << "    c" << k << ".store(sC);\n"
+          << "  }\n";
+    }
+  }
+  out << "}\n\n";
+}
+
 // Emit general Metal 4 batched 64x64 real GEMM kernels (grid.z = batch_count)
 inline void emit_m4_batch_gemm_kernels(std::ostringstream& out) {
   struct Variant { const char* name; const char* ty; bool ta; bool tb; };
@@ -760,12 +1009,14 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
   out << "#pragma once\n"
       << "// ============================================================================\n"
       << "// wedderburn-gemm — Generated Shared C++20 / MSL ABI (AUTO-GENERATED)\n"
-      << "// Contract Version: v0.4 (All 4 Algebras + Bridges + GPU C4-POLAR + Minimal Spinor Modules)\n"
+      << "// Contract Version: v0.5 (All 4 Algebras + Bridges + GPU C4-POLAR + Spinor Modules + Fused 8M/3M)\n"
       << "// Memory Layout (C3): Component-Major SoA Planes [n][R * C]\n"
       << "// ============================================================================\n\n"
-      << "#define WB_CONTRACT_VERSION \"v0.4\"\n"
+      << "#define WB_CONTRACT_VERSION \"v0.5\"\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
+      << "#define WB_M4_FUSED_BM 32\n"
+      << "#define WB_M4_FUSED_BN 64\n"
       << "#define WB_SG_BM 32\n"
       << "#define WB_SG_BN 32\n\n"
       << "#if defined(__METAL_VERSION__)\n"
@@ -902,6 +1153,16 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "}\n"
       << "inline WbDispatchSpec wb_dispatch_spinor_dW_m4(const WbAlgDesc& alg, uint32_t K_s, uint32_t N_s) {\n"
       << "  return wb_dispatch_m4(K_s * alg.spinor.mat_n, N_s * alg.spinor.mat_n, uint32_t(alg.spinor.div_type));\n"
+      << "}\n"
+      << "// v0.5 Fused MIN_MUL (Howell-Lafon 8M / Gauss 3M) dispatch helpers\n"
+      << "inline WbDispatchSpec wb_dispatch_minmul_fused_m4(uint32_t M, uint32_t N) {\n"
+      << "  return {{wb_ceil_div(N, WB_M4_FUSED_BN), wb_ceil_div(M, WB_M4_FUSED_BM), 1U}, {128U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_minmul_batch_m4(const WbAlgDesc& alg, uint32_t M, uint32_t N) {\n"
+      << "  return wb_dispatch_m4(M, N, alg.minmul_rank);\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_rm_minmul(uint32_t cols_a, uint32_t rows) {\n"
+      << "  return wb_dispatch_2d(wb_ceil_div(cols_a, 4U), rows);\n"
       << "}\n"
       << "#endif\n";
   return out.str();
@@ -1664,6 +1925,8 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       << "using namespace metal;\n\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
+      << "#define WB_M4_FUSED_BM 32\n"
+      << "#define WB_M4_FUSED_BN 64\n"
       << "#define WB_SG_BM 32\n"
       << "#define WB_SG_BN 32\n\n"
       << "struct WbGemmParams {\n"
@@ -1902,6 +2165,27 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       codegen_detail::emit_m4_recombine_kernel(out, "wb_recombine_W_" + s + "_f32", d, mp.rank, mp.W);
       codegen_detail::emit_m4_recombine_kernel(out, "wb_recombine_U_" + s + "_f32", d, mp.rank, mp.U);
       codegen_detail::emit_m4_recombine_kernel(out, "wb_recombine_V_" + s + "_f32", d, mp.rank, mp.V);
+
+      // v0.5 Fused RM <-> MIN_MUL bridges + single-pass f32->f16 persistent V weight cache
+      codegen_detail::emit_m4_rm_to_minmul_kernel(out, "wb_rm_to_minmul_U_" + s + "_f16", "half", d, mp.rank, mp.U);
+      codegen_detail::emit_m4_rm_to_minmul_kernel(out, "wb_rm_to_minmul_W_" + s + "_f16", "half", d, mp.rank, mp.W);
+      codegen_detail::emit_m4_rm_to_minmul_kernel(out, "wb_rm_to_minmul_U_" + s + "_f32", "float", d, mp.rank, mp.U);
+      codegen_detail::emit_m4_rm_to_minmul_kernel(out, "wb_rm_to_minmul_W_" + s + "_f32", "float", d, mp.rank, mp.W);
+      codegen_detail::emit_m4_soa_to_minmul_f32_to_f16_kernel(out, "wb_soa_to_minmul_V_" + s + "_f32_to_f16", d, mp.rank, mp.V);
+      codegen_detail::emit_m4_minmul_to_rm_kernel(out, "wb_minmul_W_to_rm_" + s + "_f32", d, mp.rank, mp.W);
+      codegen_detail::emit_m4_minmul_to_rm_kernel(out, "wb_minmul_U_to_rm_" + s + "_f32", d, mp.rank, mp.U);
+
+      // v0.5 ZERO-Q_hat Epilogue-Fused Metal 4 MIN_MUL GEMMs (SoA + Direct Row-Major!)
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_fwd_" + s + "_minmul_m4_fp16", "half", d, mp.rank, false, false, mp.W, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dA_" + s + "_minmul_m4_fp16", "half", d, mp.rank, false, true, mp.U, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dB_" + s + "_minmul_m4_fp16", "half", d, mp.rank, true, false, mp.V, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_fwd_" + s + "_minmul_rm_m4_fp16", "half", d, mp.rank, false, false, mp.W, true);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dA_" + s + "_minmul_rm_m4_fp16", "half", d, mp.rank, false, true, mp.U, true);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_fwd_" + s + "_minmul_fp32", "float", d, mp.rank, false, false, mp.W, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dA_" + s + "_minmul_fp32", "float", d, mp.rank, false, true, mp.U, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dB_" + s + "_minmul_fp32", "float", d, mp.rank, true, false, mp.V, false);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_fwd_" + s + "_minmul_rm_fp32", "float", d, mp.rank, false, false, mp.W, true);
+      codegen_detail::emit_m4_minmul_fused_kernel(out, "wb_gemm_bwd_dA_" + s + "_minmul_rm_fp32", "float", d, mp.rank, false, true, mp.U, true);
       out << "#endif  // __METAL_VERSION__ >= 400\n\n";
     }
     // Emit uniform single-pass Wedderburn pack/unpack, Row-Major & AoS-Interleaved spinor bridges,
