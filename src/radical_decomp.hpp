@@ -507,6 +507,41 @@ inline void emit_radical_unpack_kernel(std::ostringstream& out,
   out << "}\n\n";
 }
 
+// Emit single-pass fused Radical + MIN_MUL pack: A[d, R, C] -> M_lin * P * A in [rank, R, C]
+// Eliminates separate wb_prep_U / wb_prep_V DRAM passes for DH(SE3) 8M & C-dual 3M!
+inline void emit_rad_minmul_pack_kernel(std::ostringstream& out,
+                                        const std::string& fn_name,
+                                        const std::string& src_type,
+                                        const std::string& dst_type,
+                                        int d,
+                                        const Mat& fused_MP) {
+  const int rank = fused_MP.rows;
+  out << "kernel void " << fn_name << "(\n"
+      << "    device const " << src_type << "* src [[buffer(0)]],\n"
+      << "    device " << dst_type << "* dst [[buffer(1)]],\n"
+      << "    constant uint2& dims [[buffer(2)]],\n"
+      << "    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint R = dims.x, C = dims.y;\n"
+      << "  const uint r = gid.y, c = gid.x;\n"
+      << "  if (r >= R || c >= C) return;\n"
+      << "  const ulong plane = ulong(R) * ulong(C);\n"
+      << "  const ulong pos = ulong(r) * ulong(C) + ulong(c);\n";
+  for (int i = 0; i < d; ++i) {
+    out << "  const float x" << i << " = float(src[" << i << "UL * plane + pos]);\n";
+  }
+  for (int k = 0; k < rank; ++k) {
+    out << "  dst[" << k << "UL * plane + pos] = " << dst_type << "("
+        << codegen_detail::emit_lincomb_expr(fused_MP, k, d, "x", "") << ");\n";
+  }
+  out << "}\n\n";
+}
+
+struct RadicalCodegenTarget {
+  std::string slug;
+  AlgebraSpec spec;
+  RadicalDecomposition rdec;
+};
+
 inline void emit_radical_algebra_kernels_metal(std::ostringstream& out,
                                                const std::string& slug,
                                                const RadicalDecomposition& rdec) {
@@ -517,6 +552,8 @@ inline void emit_radical_algebra_kernels_metal(std::ostringstream& out,
       << "// ============================================================================\n\n";
   emit_mat_pack_kernel(out, "wb_rad_pack0_" + slug + "_f16", "half", "half", rdec.dim, rdec.P0, rdec.S_dec);
   emit_mat_pack_kernel(out, "wb_rad_pack1_" + slug + "_f16", "half", "half", rdec.dim, rdec.P1, rdec.S_dec);
+  emit_mat_pack_kernel(out, "wb_rad_pack0_" + slug + "_f32_to_f16", "float", "half", rdec.dim, rdec.P0, rdec.S_dec);
+  emit_mat_pack_kernel(out, "wb_rad_pack1_" + slug + "_f32_to_f16", "float", "half", rdec.dim, rdec.P1, rdec.S_dec);
   emit_mat_pack_kernel(out, "wb_rad_pack0_" + slug + "_f32", "float", "float", rdec.dim, rdec.P0, rdec.S_dec);
   emit_mat_pack_kernel(out, "wb_rad_pack1_" + slug + "_f32", "float", "float", rdec.dim, rdec.P1, rdec.S_dec);
   if (!rdec.tau_is_identity) {
@@ -525,6 +562,145 @@ inline void emit_radical_algebra_kernels_metal(std::ostringstream& out,
     emit_radical_unpack_kernel(out, "wb_rad_unpack_dA_" + slug + "_f32", rdec, true);
   }
   emit_radical_unpack_kernel(out, "wb_rad_unpack_" + slug + "_f32", rdec, false);
+
+  // If quotient S is a single division-algebra block (C or H, n=1), emit single-pass fused Radical + MIN_MUL pack kernels!
+  if (rdec.S_dec.blocks.size() == 1 && rdec.S_dec.blocks[0].mat_n == 1 &&
+      rdec.S_dec.min_mul_real_gemms() < rdec.S_dec.stable_real_gemms()) {
+    BilinearPlan smp = compile_bilinear_plan(rdec.S_spec, rdec.S_dec, LoweringMode::MIN_MUL);
+    // Note: S_dec.F is orthogonal, and P0 = F * V_S^T maps A -> S_leaf directly;
+    // smp.U / smp.V map S_spec -> rank, so U_leaf = smp.U * F^T maps S_leaf -> rank!
+    Mat U_leaf = matmul(smp.U, rdec.S_dec.F.transpose());
+    Mat V_leaf = matmul(smp.V, rdec.S_dec.F.transpose());
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack0_minmul_U_" + slug + "_f16", "half", "half", rdec.dim, matmul(U_leaf, rdec.P0));
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack1_minmul_U_" + slug + "_f16", "half", "half", rdec.dim, matmul(U_leaf, rdec.P1));
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack0_minmul_V_" + slug + "_f16", "half", "half", rdec.dim, matmul(V_leaf, rdec.P0));
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack1_minmul_V_" + slug + "_f16", "half", "half", rdec.dim, matmul(V_leaf, rdec.P1));
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack0_minmul_V_" + slug + "_f32_to_f16", "float", "half", rdec.dim, matmul(V_leaf, rdec.P0));
+    emit_rad_minmul_pack_kernel(out, "wb_rad_pack1_minmul_V_" + slug + "_f32_to_f16", "float", "half", rdec.dim, matmul(V_leaf, rdec.P1));
+    if (!rdec.tau_is_identity) {
+      emit_rad_minmul_pack_kernel(out, "wb_rad_packT_minmul_U_" + slug + "_f16", "half", "half", rdec.dim, matmul(U_leaf, rdec.P0_tau));
+    }
+  }
+}
+
+inline std::string emit_radical_abi_ext(const std::vector<RadicalCodegenTarget>& rtargets) {
+  if (rtargets.empty()) return "";
+  std::ostringstream out;
+  out << "\n#if !defined(__METAL_VERSION__)\n"
+      << "// ============================================================================\n"
+      << "// Stage 1B Non-Semisimple Radical Algebra Descriptors (Bremner Quotient)\n"
+      << "// ============================================================================\n"
+      << "struct WbRadicalAlgDesc {\n"
+      << "  const char* slug;\n"
+      << "  const char* name;\n"
+      << "  const char* signature;\n"
+      << "  uint32_t    dim;\n"
+      << "  uint32_t    s_dim;\n"
+      << "  uint32_t    rad_dim;\n"
+      << "  bool        tau_is_identity;\n"
+      << "  uint32_t    stable_rank;\n"
+      << "  uint32_t    minmul_rank;\n"
+      << "  uint32_t    num_groups;\n"
+      << "  WbBlockGroupDesc groups[8];\n"
+      << "};\n\n"
+      << "static constexpr uint32_t WB_NUM_RADICAL_ALGEBRAS = " << rtargets.size() << "U;\n"
+      << "static constexpr WbRadicalAlgDesc WB_RADICAL_ALGEBRAS[" << rtargets.size() << "] = {\n";
+  for (const auto& rt : rtargets) {
+    auto groups = group_wedderburn_blocks(rt.rdec.S_dec);
+    out << "  {\"" << rt.slug << "\", \"" << rt.spec.name << "\", \"" << rt.rdec.signature() << "\", "
+        << rt.rdec.dim << "U, " << rt.rdec.s_dim << "U, " << rt.rdec.rad_dim << "U, "
+        << (rt.rdec.tau_is_identity ? "true" : "false") << ", "
+        << rt.rdec.stable_real_gemms() << "U, " << rt.rdec.min_mul_real_gemms() << "U, "
+        << groups.size() << "U, {";
+    for (size_t g = 0; g < groups.size(); ++g) {
+      const char* dstr = (groups[g].div_alg == DivAlg::R) ? "WbDivType::R"
+                       : (groups[g].div_alg == DivAlg::C) ? "WbDivType::C" : "WbDivType::H";
+      out << (g ? ", " : "") << "{" << dstr << ", " << groups[g].mat_n << "U, "
+          << groups[g].f_offset << "U, " << groups[g].batch_count << "U}";
+    }
+    out << "}},\n";
+  }
+  out << "};\n#endif\n";
+  return out.str();
+}
+
+inline std::string emit_radical_cpu_ext(const std::vector<RadicalCodegenTarget>& rtargets) {
+  if (rtargets.empty()) return "";
+  std::ostringstream out;
+  out << "\nnamespace wb_cpu {\n\n";
+  for (const auto& rt : rtargets) {
+    const int d = rt.spec.dim;
+    const std::string& s = rt.slug;
+    struct Nz { int i, j, k; double val; };
+    std::vector<Nz> nz;
+    for (int i = 0; i < d; ++i)
+      for (int j = 0; j < d; ++j)
+        for (int k = 0; k < d; ++k)
+          if (std::abs(rt.spec.at(i, j, k)) > 1e-15) nz.push_back({i, j, k, rt.spec.at(i, j, k)});
+
+    auto emit_tbl = [&]() {
+      out << "  static constexpr int nz_i[" << nz.size() << "] = {";
+      for (size_t q = 0; q < nz.size(); ++q) out << (q ? "," : "") << nz[q].i;
+      out << "};\n  static constexpr int nz_j[" << nz.size() << "] = {";
+      for (size_t q = 0; q < nz.size(); ++q) out << (q ? "," : "") << nz[q].j;
+      out << "};\n  static constexpr int nz_k[" << nz.size() << "] = {";
+      for (size_t q = 0; q < nz.size(); ++q) out << (q ? "," : "") << nz[q].k;
+      out << "};\n  static constexpr double nz_v[" << nz.size() << "] = {";
+      for (size_t q = 0; q < nz.size(); ++q) out << (q ? "," : "") << codegen_detail::fmt_d(nz[q].val);
+      out << "};\n";
+    };
+
+    out << "// Radical Algebra FP64 Oracle: " << rt.spec.name << " (" << rt.rdec.signature() << ")\n";
+    out << "inline void wb_rad_fwd_" << s << "_fp64(const double* A, const double* B, double* C, const WbGemmParams& p) {\n"
+        << "  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sB = K * N, sC = M * N;\n"
+        << "  const double alpha = double(p.alpha), beta = double(p.beta);\n"
+        << "  for (size_t idx = 0; idx < " << d << " * sC; ++idx) C[idx] = (beta == 0.0) ? 0.0 : (beta * C[idx]);\n";
+    emit_tbl();
+    out << "  for (size_t e = 0; e < " << nz.size() << "; ++e) {\n"
+        << "    const double sc = alpha * nz_v[e];\n"
+        << "    const double* Ap = A + size_t(nz_i[e]) * sA;\n"
+        << "    const double* Bp = B + size_t(nz_j[e]) * sB;\n"
+        << "    double* Cp = C + size_t(nz_k[e]) * sC;\n"
+        << "    for (size_t m = 0; m < M; ++m) for (size_t k = 0; k < K; ++k) {\n"
+        << "      const double av = sc * Ap[m * K + k]; const double* br = Bp + k * N; double* cr = Cp + m * N;\n"
+        << "      for (size_t n = 0; n < N; ++n) cr[n] += av * br[n];\n"
+        << "    }\n  }\n}\n\n";
+    out << "inline void wb_rad_bwd_dA_" << s << "_fp64(const double* dC, const double* B, double* dA, const WbGemmParams& p) {\n"
+        << "  const size_t M = p.M, N = p.N, K = p.K, sDC = M * N, sB = K * N, sDA = M * K;\n"
+        << "  const double alpha = double(p.alpha), beta = double(p.beta);\n"
+        << "  for (size_t idx = 0; idx < " << d << " * sDA; ++idx) dA[idx] = (beta == 0.0) ? 0.0 : (beta * dA[idx]);\n";
+    emit_tbl();
+    out << "  for (size_t e = 0; e < " << nz.size() << "; ++e) {\n"
+        << "    const double sc = alpha * nz_v[e];\n"
+        << "    const double* dCp = dC + size_t(nz_k[e]) * sDC;\n"
+        << "    const double* Bp  = B  + size_t(nz_j[e]) * sB;\n"
+        << "    double* dAp       = dA + size_t(nz_i[e]) * sDA;\n"
+        << "    for (size_t m = 0; m < M; ++m) {\n"
+        << "      const double* dcr = dCp + m * N; double* dar = dAp + m * K;\n"
+        << "      for (size_t k = 0; k < K; ++k) {\n"
+        << "        const double* br = Bp + k * N; double acc = 0.0;\n"
+        << "        for (size_t n = 0; n < N; ++n) acc += dcr[n] * br[n];\n"
+        << "        dar[k] += sc * acc;\n"
+        << "      }\n    }\n  }\n}\n\n";
+    out << "inline void wb_rad_bwd_dB_" << s << "_fp64(const double* A, const double* dC, double* dB, const WbGemmParams& p) {\n"
+        << "  const size_t M = p.M, N = p.N, K = p.K, sA = M * K, sDC = M * N, sDB = K * N;\n"
+        << "  const double alpha = double(p.alpha), beta = double(p.beta);\n"
+        << "  for (size_t idx = 0; idx < " << d << " * sDB; ++idx) dB[idx] = (beta == 0.0) ? 0.0 : (beta * dB[idx]);\n";
+    emit_tbl();
+    out << "  for (size_t e = 0; e < " << nz.size() << "; ++e) {\n"
+        << "    const double sc = alpha * nz_v[e];\n"
+        << "    const double* Ap  = A  + size_t(nz_i[e]) * sA;\n"
+        << "    const double* dCp = dC + size_t(nz_k[e]) * sDC;\n"
+        << "    double* dBp       = dB + size_t(nz_j[e]) * sDB;\n"
+        << "    for (size_t m = 0; m < M; ++m) {\n"
+        << "      const double* ar = Ap + m * K; const double* dcr = dCp + m * N;\n"
+        << "      for (size_t k = 0; k < K; ++k) {\n"
+        << "        const double av = sc * ar[k]; double* dbr = dBp + k * N;\n"
+        << "        for (size_t n = 0; n < N; ++n) dbr[n] += av * dcr[n];\n"
+        << "      }\n    }\n  }\n}\n\n";
+  }
+  out << "}  // namespace wb_cpu\n";
+  return out.str();
 }
 
 }  // namespace radical_codegen

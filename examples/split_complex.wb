@@ -1,0 +1,10 @@
+# Split-Complex (Hyperbolic) Numbers: R[j]/(j^2 = +1) ~= R (+) R
+# Automatic Maehara-Murota discovery: 4 -> 2 real GEMMs (2.00x cut, 2x weight cut)
+name SplitComplex
+slug splitc
+dim 2
+basis 1 j
+T 0 0 0 1
+T 0 1 1 1
+T 1 0 1 1
+T 1 1 0 1

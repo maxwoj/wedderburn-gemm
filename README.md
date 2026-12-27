@@ -18,6 +18,32 @@ Its primary downstream consumer is **`CirnoMars`** (`Exp 020+`), where replacing
 
 ---
 
+## Quickstart — General Finite-Dimensional Algebra Compiler CLI (`[PROVEN]`, `Exp 008`)
+
+Zero external dependencies (pure C++20 + macOS Apple Metal / Accelerate):
+
+```bash
+# Build compiler & run cross-phase verification suite (Phases 0, 4B, 5A, 5C + blind O(d)-scrambled GPU)
+make test
+
+# Compile any custom .wb algebra specs + built-in radical algebras (Dual, DH(SE3), 3D PGA Cl(3,0,1))
+./build/wb_compile build/my_bundle --with-radical \
+  --spec examples/split_complex.wb \
+  --spec examples/cl20.wb \
+  --spec examples/pga2d.wb \
+  --spec examples/cyclic_c3.wb
+```
+
+Example `.wb` specification (`examples/pga2d.wb` — 2D Projective Geometric Algebra $\mathrm{Cl}(2,0,1)$):
+```text
+name Cl(2,0,1)
+slug pga2d
+clifford 2 0 1
+```
+`wb_compile` automatically checks associativity, classifies semisimple $*$-algebras (Stage 1 Maehara–Murota) vs. square-zero radical algebras (Stage 1B Bremner quotient), rejects unsupported algebras fail-closed (e.g., `examples/bad_rx3.wb`), and emits standalone `wedderburn_abi.h`, `wedderburn_cpu.h`, and `wedderburn_kernels.metal`.
+
+---
+
 ## Verified Mathematical Foundation
 
 1. **Stage 1 — Orthogonal Wedderburn–Artin Splitting ($\kappa_2 = 1$):** Numerical orthogonal block-diagonalization of real matrix $*$-algebras (**Maehara & Murota, 2010/2011**) in compile-time FP64 — automatically decomposing $\mathbb{R}[D_4] \cong \mathbb{R}^4 \oplus M_2(\mathbb{R})$ (`64 → 12` real GEMMs) and $\mathrm{Cl}(3,0) \cong M_2(\mathbb{C})$ (`64 → 32` real GEMMs, or `16` on spinor left ideals $\mathbb{C}^2$) with guaranteed orthogonal conditioning $\kappa_2(Q) = 1$ for FP16 safety. *(Symbolic reference for future non-semisimple radical quotients: Bremner, `arXiv:1008.2006`.)*

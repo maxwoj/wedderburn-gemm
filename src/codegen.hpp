@@ -1759,6 +1759,11 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha, p.beta};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_fwd_" << lslug << "_fp64(X, Wp.data(), Y, gp);\n";
+        } else {
+          out << "  for (size_t m = 0; m < gp.M; ++m) for (size_t c = 0; c < gp.N; ++c) {\n"
+              << "    double acc = 0.0; for (size_t k = 0; k < gp.K; ++k) acc += X[m * gp.K + k] * Wp[k * gp.N + c];\n"
+              << "    double& dst = Y[m * gp.N + c]; dst = (gp.beta == 0.0f) ? (double(gp.alpha) * acc) : (double(gp.alpha) * acc + double(gp.beta) * dst);\n"
+              << "  }\n";
         }
         out << "}\n\n";
 
@@ -1770,6 +1775,11 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha, p.beta};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_bwd_dA_" << lslug << "_fp64(dY, Wp.data(), dX, gp);\n";
+        } else {
+          out << "  for (size_t m = 0; m < gp.M; ++m) for (size_t k = 0; k < gp.K; ++k) {\n"
+              << "    double acc = 0.0; for (size_t c = 0; c < gp.N; ++c) acc += dY[m * gp.N + c] * Wp[k * gp.N + c];\n"
+              << "    double& dst = dX[m * gp.K + k]; dst = (gp.beta == 0.0f) ? (double(gp.alpha) * acc) : (double(gp.alpha) * acc + double(gp.beta) * dst);\n"
+              << "  }\n";
         }
         out << "}\n\n";
 
@@ -1781,6 +1791,11 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, 1.0f, 0.0f};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_bwd_dB_" << lslug << "_fp64(X, dY, Gp.data(), gp);\n";
+        } else {
+          out << "  for (size_t k = 0; k < gp.K; ++k) for (size_t c = 0; c < gp.N; ++c) {\n"
+              << "    double acc = 0.0; for (size_t m = 0; m < gp.M; ++m) acc += X[m * gp.K + k] * dY[m * gp.N + c];\n"
+              << "    Gp[k * gp.N + c] = acc;\n"
+              << "  }\n";
         }
         out << "  const double alpha = double(p.alpha), beta = double(p.beta);\n"
             << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"
@@ -1814,6 +1829,8 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << codegen_detail::fmt_f(blk.scale_alpha) << ", p.beta};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_fwd_" << lslug << "_neon(X, Wp.data(), Y, gp);\n";
+        } else {
+          out << "  detail::real_gemm_neon(X, Wp.data(), Y, gp.M, gp.N, gp.K, false, false, gp.alpha, gp.beta);\n";
         }
         out << "}\n\n";
 
@@ -1825,6 +1842,8 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << codegen_detail::fmt_f(blk.scale_alpha) << ", p.beta};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_bwd_dA_" << lslug << "_neon(dY, Wp.data(), dX, gp);\n";
+        } else {
+          out << "  detail::real_gemm_neon(dY, Wp.data(), dX, gp.M, gp.N, gp.K, false, true, gp.alpha, gp.beta);\n";
         }
         out << "}\n\n";
 
@@ -1834,6 +1853,8 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << "  WbGemmParams gp{p.M * " << n << "U, p.N * " << n << "U, p.K, 1.0f, 0.0f};\n";
         if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
           out << "  wb_gemm_bwd_dB_" << lslug << "_neon(X, dY, Gp.data(), gp);\n";
+        } else {
+          out << "  detail::real_gemm_neon(X, dY, Gp.data(), gp.M, gp.N, gp.K, true, false, 1.0f, 0.0f);\n";
         }
         out << "  wb_unpack_" << s << "_f32(Gp.data(), dW, p.M, p.N, p.alpha, p.beta);\n"
             << "}\n\n";
@@ -1864,19 +1885,35 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
             << "  const size_t brr = size_t(" << delta << ") * br * br;\n"
             << "  std::vector<float> Xn(total), A(brr), A2(brr), M(brr);\n"
             << "  for (int it = 0; it < 5; ++it) {\n"
-            << "    if (bK <= bN) {\n"
-            << "      wb_gemm_bwd_dA_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bN), 1.0f, 0.0f});\n"
-            << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bK), 1.0f, 0.0f});\n"
-            << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
-            << "      Xn = Xp;\n"
-            << "      wb_gemm_fwd_" << lslug << "_neon(M.data(), Xp.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bK), 1.0f, kA});\n"
-            << "    } else {\n"
-            << "      wb_gemm_bwd_dB_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bK), 1.0f, 0.0f});\n"
-            << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bN), 1.0f, 0.0f});\n"
-            << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
-            << "      Xn = Xp;\n"
-            << "      wb_gemm_fwd_" << lslug << "_neon(Xp.data(), M.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bN), 1.0f, kA});\n"
-            << "    }\n"
+            << "    if (bK <= bN) {\n";
+        if (blk.div_alg == DivAlg::R) {
+          out << "      detail::real_gemm_neon(Xp.data(), Xp.data(), A.data(), bK, bK, bN, false, true, 1.0f, 0.0f);\n"
+              << "      detail::real_gemm_neon(A.data(), A.data(), A2.data(), bK, bK, bK, false, false, 1.0f, 0.0f);\n"
+              << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "      Xn = Xp;\n"
+              << "      detail::real_gemm_neon(M.data(), Xp.data(), Xn.data(), bK, bN, bK, false, false, 1.0f, kA);\n";
+        } else {
+          out << "      wb_gemm_bwd_dA_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "      Xn = Xp;\n"
+              << "      wb_gemm_fwd_" << lslug << "_neon(M.data(), Xp.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bK), 1.0f, kA});\n";
+        }
+        out << "    } else {\n";
+        if (blk.div_alg == DivAlg::R) {
+          out << "      detail::real_gemm_neon(Xp.data(), Xp.data(), A.data(), bN, bN, bK, true, false, 1.0f, 0.0f);\n"
+              << "      detail::real_gemm_neon(A.data(), A.data(), A2.data(), bN, bN, bN, false, false, 1.0f, 0.0f);\n"
+              << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "      Xn = Xp;\n"
+              << "      detail::real_gemm_neon(Xp.data(), M.data(), Xn.data(), bK, bN, bN, false, false, 1.0f, kA);\n";
+        } else {
+          out << "      wb_gemm_bwd_dB_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bK), 1.0f, 0.0f});\n"
+              << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bN), 1.0f, 0.0f});\n"
+              << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+              << "      Xn = Xp;\n"
+              << "      wb_gemm_fwd_" << lslug << "_neon(Xp.data(), M.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bN), 1.0f, kA});\n";
+        }
+        out << "    }\n"
             << "    Xp.swap(Xn);\n"
             << "  }\n"
             << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"

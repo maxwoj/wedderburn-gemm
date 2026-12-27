@@ -1,0 +1,5 @@
+# Cyclic Group Algebra R[C_3] ~= R (+) C (dim=3, real 3-point DFT via Maehara-Murota!)
+# Compresses 9 -> 5 (STABLE) / 4 (MIN_MUL) real GEMMs (1.80x / 2.25x cut)
+name R[C_3]
+slug c3
+cyclic 3

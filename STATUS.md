@@ -2,18 +2,17 @@
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
 > **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.5`** superset)
-> **Last Updated:** `2026-12-27 21:12 CET`
+> **Last Updated:** `2026-12-27 21:24 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 5A (`v0.5`, branch `phase5a-v05`) — Vectorized `RM ↔ Howell–Lafon 8M / Gauss 3M` & Zero-`Q_hat` Epilogue-Fused Metal 4 `QuatH` `[PROVEN]` (`Exp 007`)!**
-  - Targets `CirnoMars Exp 020b/020c`'s #1 remaining bottleneck (`QuatH_D2496` `F+B`): vectorized `float4`/`half4` `RM_Split ↔ 8M` bridges (`50.1 ms` vs `88.7 ms` scalar), persistent `V_hat` weight cache shared across `fwd` + `bwd_dA`, and zero-`Q_hat` `32×64` epilogue-fused Direct-RM Metal 4 kernels (`8/8` unaligned `103×99×19` parity gates PASS, `0` failures).
-  - **Higham Safety Verified:** `8M FP16` achieves `relL2 = 4.12e-04` (`imag = 4.10e-04`) on realistic `CirnoMars` $S^{11} \times \mathrm{PolarNS5}(\mathbb{H})$ inputs (vs `16M`'s `2.95e-04`).
-  - **M5 Pro `QuatH_D2496` (`15.83 MiB` SRAM flagship, `K=4` ticks, all 8 projections `F+B`):** **`Hyb8M` hits `327.3 ms` — `1.48×` faster than `v0.4` `16M` (`483.9 ms`, `-156.6 ms` saved!) and `1.06×` faster than `Dense_D2496` (`348.0 ms`) with `4×` fewer weights!**
-- **Latest Exported Bundles for `CirnoMars`:**
-  - **`exports/cirnomars_v0.5/`** *(on branch `phase5a-v05` — 100% backward-compatible superset of `v0.4` adding vectorized `8M`/`3M` bridges + zero-`Q_hat` fused Direct-RM `QuatH`!)*:
+- **Active Phase:** **Phase 5C (branch `phase5c-cli-radical`) — General `.wb` Structure-Constant Compiler CLI + Persistent/Fused Radical Kernels `[PROVEN]` (`Exp 008`)!**
+  - Zero-dependency `.wb` parser ([spec_parser.hpp](./src/spec_parser.hpp)) + auto-classifying `wb_compile` CLI (`--with-radical`, `--spec <file.wb>`) automatically compiles arbitrary semisimple (`SplitComplex`, `Cl(2,0)`, `R[C_3]`) and square-zero radical (`Dual`, `DH(SE3)`, `2D PGA Cl(2,0,1)`, `3D PGA Cl(3,0,1)`) algebras, rejecting `R[x]/(x^3)` fail-closed (`11/11` GPU parity PASS, `0` warnings).
+  - Apple M5 Pro `1024^3`: **`60.62 Eff TF/s`** on **2D PGA `Cl(2,0,1)`** (`2.267 ms`, `1.99×` HW FP16 peak, `8×` wt cut) and **`43.65 Eff TF/s`** on **Fused-`8M` `DH(SE3)`** (`Persist-V Bat8M`, `3.148 ms`, `1.29×` faster than `STABLE`).
+- **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main` `f926b95`):**
+  - **`exports/cirnomars_v0.5/`** *(100% backward-compatible superset of `v0.4` adding vectorized `RM ↔ 8M/3M` bridges, persistent `V_hat` weights, and zero-`Q_hat` fused Direct-RM `QuatH` — **`1.33×–1.48×` faster `QuatH_D2496` `F+B`**, beating `Dense_D2496` outright with `4×` fewer weights!)*:
     - `wedderburn_abi.h` — SHA-256 `f4e7fa3e40c2de1f7db5d306a18bd3b7bc14df0df1bf7734e74c3a9a9c23536f`
     - `wedderburn_cpu.h` — SHA-256 `54dc839a69f2c48f1d0bc9136cc307e113d0fb4548a26d9e2fc0d175bb3b1f59`
     - `wedderburn_kernels.metal` — SHA-256 `199f6431ea4f5098137fcb66fb12f4bf5fa513c6743468da215a45f5841ef4f2`
@@ -41,6 +40,7 @@
 | **`C7`** | Export drop-in bundles `exports/cirnomars_v0.1/`–`v0.5/` + SHA-256 `MANIFEST.md` | **`[PROVEN]`** | [v0.1](./exports/cirnomars_v0.1/MANIFEST.md) – [v0.4](./exports/cirnomars_v0.4/MANIFEST.md) & [v0.5 MANIFEST](./exports/cirnomars_v0.5/MANIFEST.md) |
 | **`Phase 4B`** | Bremner non-semisimple radical quotient (`Dual`, `DH(SE3)`, `3D PGA Cl(3,0,1)`) | **`[PROVEN]`** | [Exp 006](./research/experiments/006-phase4b-bremner-radical-pga.md): `6/6` Stage 1B + `14/14` GPU parity PASS (incl. blind $O(16)$-scrambled `Cl(3,0,1)_rot`), **`66.09 Eff TF/s`** on `3D PGA` (`16×` wt cut) & **`37.29 Eff TF/s`** on `DH(SE3)` |
 | **`Phase 5A`** | `v0.5` Fused `RM ↔ Howell–Lafon 8M` & Zero-`Q_hat` `QuatH` (`Hyb8M`) | **`[PROVEN]`** | [Exp 007](./research/experiments/007-phase5a-v05-fused-8m-quath.md): `8/8` parity PASS, Higham $S^{11} \times \mathrm{Polar}(\mathbb{H})$ `4.12e-04`, **`1.48×` faster `QuatH_D2496` `F+B`** (`327.3` vs `483.9 ms`, beats `Dense_D2496`!) |
+| **`Phase 5C`** | General `.wb` CLI + Auto-Classifying Semisimple/Radical + Fused `8M` `DH` | **`[PROVEN]`** | [Exp 008](./research/experiments/008-phase5c-general-cli-radical.md): `11/11` GPU parity PASS (`SplitComplex`, `Cl(2,0)`, `R[C_3]`, `2D PGA`, `DH`, `3D PGA`), fail-closed `bad_rx3.wb`, **`60.62 Eff TF/s`** `2D PGA` & **`43.65 Eff TF/s`** `DH(SE3)` |
 
 ---
 

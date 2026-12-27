@@ -1,0 +1,6 @@
+# 2D Projective Geometric Algebra (PGA) Cl(2,0,1) (dim=8, rad=4, e2^2=0)
+# Automatic Stage 1B Bremner radical quotient: M_2(R) (+) e0_skew*M_2(R)
+# Compresses 64 -> 24 real GEMMs (2.67x FLOP cut, 8x weight cut!)
+name Cl(2,0,1)
+slug pga2d
+clifford 2 0 1

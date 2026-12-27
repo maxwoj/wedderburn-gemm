@@ -21,12 +21,13 @@ TEST_P3     := $(BUILD_DIR)/test_phase3_v03
 TEST_P4     := $(BUILD_DIR)/test_phase4_spinor_v04
 TEST_P4B    := $(BUILD_DIR)/test_phase4b_radical
 TEST_P5A    := $(BUILD_DIR)/test_phase5a_v05
+TEST_P5C    := $(BUILD_DIR)/test_phase5c_cli_radical
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5c roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -78,6 +79,12 @@ $(TEST_P4B): tests/test_phase4b_radical.mm $(CODEGEN_HDR) | $(BUILD_DIR)
 $(TEST_P5A): tests/test_phase5a_v05.mm $(EXPORT_V05)/wedderburn_abi.h $(EXPORT_V05)/wedderburn_cpu.h $(EXPORT_V05)/wedderburn_kernels.metal $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
+$(BUILD_DIR)/gen_custom/wedderburn_abi.h: $(WB_COMPILE) examples/split_complex.wb examples/cl20.wb examples/pga2d.wb examples/cyclic_c3.wb
+	./$(WB_COMPILE) $(BUILD_DIR)/gen_custom --with-radical --spec examples/split_complex.wb --spec examples/cl20.wb --spec examples/pga2d.wb --spec examples/cyclic_c3.wb
+
+$(TEST_P5C): tests/test_phase5c_cli_radical.mm $(BUILD_DIR)/gen_custom/wedderburn_abi.h $(CODEGEN_HDR) | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -102,10 +109,13 @@ test-phase4b: $(TEST_P4B)
 test-phase5a: generate-v05 $(TEST_P5A)
 	./$(TEST_P5A)
 
+test-phase5c: $(TEST_P5C)
+	./$(TEST_P5C)
+
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-scrambled-gpu
+test: test-phase0 test-phase4b test-phase5a test-phase5c test-scrambled-gpu
 
 clean:
 	rm -rf $(BUILD_DIR)

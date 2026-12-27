@@ -1,0 +1,5 @@
+# 2D Clifford / Geometric Algebra Cl(2,0) ~= M_2(R) (dim=4)
+# Automatic Maehara-Murota discovery: 16 -> 8 real GEMMs (2.00x cut, 4x weight cut)
+name Cl(2,0)
+slug cl20
+clifford 2 0 0

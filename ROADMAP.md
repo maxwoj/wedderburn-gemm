@@ -83,5 +83,5 @@
 - **Goal:** Emit standalone zero-dependency `.cu` / `.cuh` kernels (`wmma` / `mma.sync` FP16→FP32 Tensor Cores + FP32) from the exact same Maehara–Murota IR (`C`, `H`, `Cl(3,0)`, `R[D4]`, minimal spinor `Cl(3,0) ↷ C^2`, and `C4-POLAR`), enabling cloud GPU offload for `CirnoMars` flagship training.
 - **Falsification Gate:** Clean compilation (`nvcc --std=c++20`), `C5` parity against FP64 oracle (`< 1e-6` FP32 / `< 2e-3` FP16), and `≥ 1.3×` speedup on wide algebraic projections vs cuBLAS dense baseline.
 
-### Phase 5C — General Structure-Constant CLI & Radical/PGA Packaging (`[HYPOTHESIS]`)
-- **Goal:** Wire Stage 1B (`Dual`, `DH(SE3)`, `3D PGA Cl(3,0,1)`, fused `wb_rad_pack`, persistent radical weights) into `wb_compile` (`--with-radical`, `--spec <file.json>`) so external users can compile arbitrary finite-dimensional associative algebras from raw structure-constant tables into verified Metal 4 + ARM64 NEON + CUDA kernels.
+### Phase 5C — General Structure-Constant CLI & Radical/PGA Packaging (`[PROVEN]` — `Exp 008`)
+- `[PROVEN]` (`Exp 008`, `src/spec_parser.hpp`, `src/wb_compile.cpp`, `examples/*.wb`) Zero-dependency `.wb` spec parser (`T i j k val`, `clifford p q r`, `cyclic n`), auto-classifying `wb_compile` driver (`--with-radical`, `--spec`), fail-closed rejection (`examples/bad_rx3.wb`), persistent radical weight packs, and fused `Radical + 8M` pack kernels — `11/11` Metal 4 GPU parity PASS (`SplitComplex`, `Cl(2,0)`, `R[C_3]`, `2D PGA Cl(2,0,1)` at **`60.62 Eff TF/s`**, `DH(SE3)` `Persist-V Bat8M` at **`43.65 Eff TF/s`**, `3D PGA Cl(3,0,1)`).

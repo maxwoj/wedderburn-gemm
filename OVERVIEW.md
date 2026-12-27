@@ -1,7 +1,7 @@
 # wedderburn-gemm — Architecture Overview
 
 > **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature
-> **Status:** Stages 0–4 Full 4-Algebra Compiler + Auto-Generated Bridges + GPU `C4-POLAR` `PolarNS5` + Minimal Left Spinor-Module Action + Stage 1B Bremner Non-Semisimple Radical Quotient + `v0.5` Vectorized `RM ↔ 8M` / Zero-`Q_hat` Fused `QuatH` (`exports/cirnomars_v0.5/`) **`[PROVEN]`** (`Exp 001`–`007`)
+> **Status:** Stages 0–4 Universal Zero-Dependency Algebraic Compiler CLI (`.wb` specs + Semisimple Maehara–Murota + Stage 1B Bremner Radical Quotient + GPU `C4-POLAR` + Minimal Spinor Modules + `v0.5` Fused `8M` `QuatH`) **`[PROVEN]`** (`Exp 001`–`008`)
 
 ---
 

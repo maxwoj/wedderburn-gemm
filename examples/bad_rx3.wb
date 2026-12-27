@@ -1,0 +1,12 @@
+# Negative fail-closed test: Truncated Polynomials R[x]/(x^3)
+# Has nilpotency index 3 (N^2 != 0) -> MUST be rejected cleanly by wb_compile!
+name R[x]/(x^3)
+slug rx3
+dim 3
+basis 1 x x2
+T 0 0 0 1
+T 0 1 1 1
+T 0 2 2 1
+T 1 0 1 1
+T 1 1 2 1
+T 2 0 2 1
