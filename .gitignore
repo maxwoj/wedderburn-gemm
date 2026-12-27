@@ -1,0 +1,38 @@
+# OS & editor metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# C / C++ / ObjC++ / Metal / CUDA build artifacts
+*.o
+*.obj
+*.d
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.air
+*.metallib
+*.ptx
+*.cubin
+*.fatbin
+build/
+bin/
+
+# Logs & temporary outputs
+*.log
+*.tmp
+*.bak
+runs/
+outputs/
+
+# Local environment & secrets
+.env
+.env.local
+*.local
