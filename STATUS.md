@@ -1,25 +1,24 @@
 # `wedderburn-gemm` — Producer Status & CirnoMars Sync Dashboard
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
-> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** / **`v0.2`** / **`v0.3`** consumer-zero-bridge + GPU `C4-POLAR` superset)
-> **Last Updated:** `2026-12-27 20:15 CET`
+> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** / **`v0.2`** / **`v0.3`** / **`v0.4`** minimal spinor-module superset)
+> **Last Updated:** `2026-12-27 20:32 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 3 (`v0.3`, isolated worktree branch `phase3-v03`) `[PROVEN]` (`Exp 004`)!**
-  - Built directly from profiling `CirnoMars Exp 020` without disturbing `main` or `v0.2`:
-    1. **Auto-Generated Single-Pass Row-Major & FP32→FP16 Bridges** (`wb_rm_to_wb_<alg>_{f16,f32}`, `wb_wb_to_rm_<alg>_f32`, `wb_wbpack_<alg>_f32_to_f16`, generic `wb_rm_to_soa_*`/`wb_soa_to_rm_*`) — eliminates `MARS`'s manual `exp020_wb_bridge.metal` completely (`8/8 PASS`, `≤ 6.53e-07` FP32 / `≤ 3.51e-04` FP16).
-    2. **Persistent Wedderburn-Space (`wb_space`) & `alpha/beta` Batched GEMMs** — flips `Cl(3,0)` `D=1344` from `0.70×` to **`1.30×` faster** than Dense M4 FP16 (`0.591 vs 0.766 ms`), `1344→2688` to **`1.45×`**, and `D=2688` to **`1.83×` faster** (`2.804 vs 5.130 ms`) with `8×` fewer weights.
-    3. **Zero-Sync, Zero-Transpose On-GPU Metal 4 & Multi-Core NEON `C4-POLAR` `PolarNS5`** (`16/16 PASS`: `≤ 6.28e-07` GPU FP32 / NEON, `≤ 1.71e-03` GPU FP16 across square/tall/wide/zero) — **`10.4×–16.8×` faster than CPU in FP32** and **`33.5×–48.3×` faster than CPU (`2.66×–25.31×` faster than Dense Metal 4!) in FP16**: `Cl(3,0) D=1344` drops from `19.06 ms` (CPU) to **`0.395 ms`** (`9.55×` vs Dense); `Cl(3,0) D=2688` drops from `105.15 ms` to **`2.206 ms`** (`13.78×` vs Dense); `R[D4] D=2688` hits **`1.187 ms`** (`25.31×` vs Dense)!
+- **Active Phase:** **Phase 4A (`v0.4`, branch `phase4-v04`) — Automatic Minimal Left Spinor-Module Action ($\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2 \cong \mathbb{R}^4$) `[PROVEN]` (`Exp 005`)!**
+  - Automatically lowers simple $M_n(\mathbb{D})$ blocks ($n > 1$) onto minimal `4D` Pauli / $S^3 \cong SU(2)$ spinors (`WbSpinorDesc`, `wb_dispatch_spinor_*`, coalesced `float4`/`half2` $\mathbb{C}^2$ bridges, single-pass `wb_phi_pack_cl30_*`, exact `C4-POLAR-SPINOR` with $s_0 = 2\|W\|_F$, and FP64/NEON oracles): **`0` failures** across `matEq=0.00e+00`, `103×99×19` NEON/Metal 4, blind $O(8)$-scrambled `Cl(3,0)_rot ↷ C^2`, and `C4-POLAR-SPINOR` (`≤ 1.13e-06` GPU FP32).
+  - Completes the full $S^3$ (`D=4H`) expressivity ladder for `CirnoMars Exp 020b`: Dense (`1×`) → `Cl(3,0) ↷ C^2` (`2×`, full $\mathrm{GL}(2,\mathbb{C})$, faster than $\mathbb{H}$!) → Quaternion $\mathbb{H}$ (`4×`) → Regular `Cl(3,0)` (`8×`, `1.32×–1.53×` faster than Dense FP16).
 - **Latest Exported Bundles for `CirnoMars`:**
-  - **`exports/cirnomars_v0.3/`** *(on `phase3-v03` worktree — ready to swap into `CirnoMars` once current `v0.2` run finishes!)*:
-    - `wedderburn_abi.h` — SHA-256 `b896add89d7384c9f651e5c059069c7c29fe0ef196ce5176c63a20c894f7fe58`
-    - `wedderburn_cpu.h` — SHA-256 `975dcc45c6f8b282b1af9d8202c8be9ebf301980520c846b1600ab15538de377`
-    - `wedderburn_kernels.metal` — SHA-256 `66f7179bed282004e2e5f24a1c17a4974b2421e4ad468028a2a7ce27e5a236de`
-    - [MANIFEST.md](./exports/cirnomars_v0.3/MANIFEST.md)
-  - **`exports/cirnomars_v0.2/`** & **`exports/cirnomars_v0.1/`** *(preserved byte-for-byte untouched)*
+  - **`exports/cirnomars_v0.4/`** *(on branch `phase4-v04` — superset of `v0.3` adding minimal spinor-module $\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2$!)*:
+    - `wedderburn_abi.h` — SHA-256 `f96c48dfbe607d57c09311a15cc50f9916e860352842cbb956da0351456b5705`
+    - `wedderburn_cpu.h` — SHA-256 `54dc839a69f2c48f1d0bc9136cc307e113d0fb4548a26d9e2fc0d175bb3b1f59`
+    - `wedderburn_kernels.metal` — SHA-256 `7123a3de4d9f135145dca3fc25ca9a9cccfe6823f89a0baeb6d0c379d9ad69d7`
+    - [MANIFEST.md](./exports/cirnomars_v0.4/MANIFEST.md)
+  - **`exports/cirnomars_v0.3/`** *(locked on branch `phase3-v03` `302d93f` — 100% of `CirnoMars` Section 8 wishlist!)*
+  - **`exports/cirnomars_v0.2/`** & **`exports/cirnomars_v0.1/`** *(locked on `main` `87819ef`, untouched)*
 - **Previous Phase (`Exp 003`, `[PROVEN]`):** Full 4-algebra compiler (`30/30` gates `PASS`, `102.05 Eff TF/s` `R[D4]`, `47.88 Eff TF/s` `Cl(3,0)`, `1.03 Eff TF/s` NEON, blind $O(d)$-scrambled GPU proof).
 
 ---

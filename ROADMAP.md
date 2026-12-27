@@ -60,7 +60,9 @@
 
 ---
 
-## Phase 4 — Extensions (Deferred Until Phases 0–3 Are Proven) (`[SPECULATIVE]`)
-- Non-semisimple / nilpotent algebras with $\mathrm{Rad}(\mathcal{A}) \neq 0$ (e.g., Projective Geometric Algebra $\mathrm{Cl}(3,0,1)$ via **Bremner `arXiv:1008.2006`** radical quotient).
-- Optional **CUDA / PTX (`sm_89`/`sm_90`/`sm_120`)** backend (pairing with `CirnoMars` cloud GPU scaling and `WissiW/aurel` 3-term Ozaki FP16 Tensor-Core emulation).
-- Optional offline greedy neighborhood tile-size benchmarker for new GPU generations.
+## Phase 4A — Minimal Left Spinor-Module Action ($\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2$, `v0.4`) (`[PROVEN]` — `Exp 005`)
+- `[PROVEN]` (`Exp 005`, `exports/cirnomars_v0.4/`) Automatic minimal left spinor-module lowering ($M_n(\mathbb{D}) \curvearrowright \mathbb{D}^n$), `float4`/`half2` $S^3 \cong \mathbb{C}^2$ bridges, single-pass `wb_phi_pack_*`, `C4-POLAR-SPINOR` ($s_0 = 2\|W\|_F$), and blind $O(8)$-scrambled `Cl(3,0)_rot ↷ C^2` GPU verification (`0` failures).
+
+## Phase 4B — Extensions (`[HYPOTHESIS]` / `[SPECULATIVE]`)
+- **Next (`Exp 006`):** Non-semisimple / nilpotent algebras with $\mathrm{Rad}(\mathcal{A}) \neq 0$ (Dual Numbers, Dual Quaternions $\mathbb{D}\mathbb{H}$, and Projective Geometric Algebra $\mathrm{Cl}(3,0,1)$ via **Bremner `arXiv:1008.2006`** radical quotient).
+- Optional **CUDA / PTX (`sm_89`/`sm_90`/`sm_120`)** backend (deferred per `CirnoMars` Contract Section 8 until `Exp 020b` proves spinor-aligned algebraic width beats Dense outright).

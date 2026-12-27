@@ -65,6 +65,11 @@ inline bool is_direct_division_leaf(const WedderburnDecomposition& dec) {
   return mat_max_abs_diff(dec.F, Mat::eye(dec.dim)) < 1e-12;
 }
 
+// Simple matrix algebra M_n(D) with n > 1 (e.g. Cl(3,0) ~= M_2(C) -> minimal left spinor ideal C^2!)
+inline bool has_minimal_spinor_module(const WedderburnDecomposition& dec) {
+  return dec.blocks.size() == 1 && dec.blocks[0].mat_n > 1;
+}
+
 namespace codegen_detail {
 
 inline std::string fmt_f(double v) {
@@ -462,12 +467,14 @@ inline void emit_wedderburn_pack_kernel_ex(std::ostringstream& out,
                                            const std::string& dst_type,
                                            const WedderburnDecomposition& dec,
                                            PackLayout layout,
-                                           bool polar_phi_scale) {
+                                           bool phi_hom_scale,
+                                           double polar_fnorm_sq_mul = 0.0) {
   const int d = dec.dim;
   const std::string vec2_type = dst_type + "2";
   const bool is_bridge = (layout != PackLayout::SoA);
+  const bool polar_mode = (polar_fnorm_sq_mul > 0.0);
   Mat M_pack = dec.F;
-  if (polar_phi_scale) {
+  if (phi_hom_scale || polar_mode) {
     for (const auto& blk : dec.blocks)
       for (int row = blk.f_offset; row < blk.f_offset + blk.param_dim; ++row)
         for (int i = 0; i < d; ++i) M_pack(row, i) *= blk.scale_alpha;
@@ -476,14 +483,14 @@ inline void emit_wedderburn_pack_kernel_ex(std::ostringstream& out,
   out << "kernel void " << fn_name << "(\n"
       << "    device const " << src_type << "* src [[buffer(0)]],\n"
       << "    device " << dst_type << "* dst [[buffer(1)]],\n";
-  if (polar_phi_scale) {
+  if (polar_mode) {
     out << "    device const float* sum_sq_buf [[buffer(2)]],\n"
         << "    constant WbPolarPackParams& p [[buffer(3)]],\n"
         << "    uint2 gid [[thread_position_in_grid]]) {\n"
         << "  const uint R = p.R, C = p.C;\n"
         << "  const uint r = gid.y, c = gid.x;\n"
         << "  if (r >= R || c >= C) return;\n"
-        << "  const float fnorm = sqrt(" << fmt_f(double(d)) << " * max(sum_sq_buf[0], 0.0f));\n"
+        << "  const float fnorm = sqrt(" << fmt_f(polar_fnorm_sq_mul) << " * max(sum_sq_buf[0], 0.0f));\n"
         << "  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));\n";
   } else if (is_bridge) {
     out << "    constant WbBridgeParams& p [[buffer(2)]],\n"
@@ -516,7 +523,7 @@ inline void emit_wedderburn_pack_kernel_ex(std::ostringstream& out,
     }
   } else {
     for (int i = 0; i < d; ++i) {
-      out << "  const float x" << i << " = " << (polar_phi_scale ? "inv_f * " : "")
+      out << "  const float x" << i << " = " << (polar_mode ? "inv_f * " : "")
           << "float(src[" << i << "UL * plane + pos]);\n";
     }
   }
@@ -753,10 +760,10 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
   out << "#pragma once\n"
       << "// ============================================================================\n"
       << "// wedderburn-gemm — Generated Shared C++20 / MSL ABI (AUTO-GENERATED)\n"
-      << "// Contract Version: v0.3 (All 4 Algebras + Fused RM Bridges + GPU C4-POLAR)\n"
+      << "// Contract Version: v0.4 (All 4 Algebras + Bridges + GPU C4-POLAR + Minimal Spinor Modules)\n"
       << "// Memory Layout (C3): Component-Major SoA Planes [n][R * C]\n"
       << "// ============================================================================\n\n"
-      << "#define WB_CONTRACT_VERSION \"v0.3\"\n"
+      << "#define WB_CONTRACT_VERSION \"v0.4\"\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
       << "#define WB_SG_BM 32\n"
@@ -800,6 +807,14 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "  uint32_t  f_offset;\n"
       << "  uint32_t  batch_count;\n"
       << "};\n"
+      << "struct WbSpinorDesc {\n"
+      << "  bool      supported;       // true for simple M_n(D) algebras (e.g. Cl(3,0) ~= M_2(C) on C^2!)\n"
+      << "  WbDivType div_type;        // division algebra D in {R, C, H}\n"
+      << "  uint32_t  mat_n;           // n (e.g. 2 for M_2(C))\n"
+      << "  uint32_t  spinor_real_dim; // n * delta (e.g. 4 for C^2 Pauli / S^3 spinor!)\n"
+      << "  float     phi_scale;       // alpha_lambda (e.g. sqrt(2) for Cl(3,0))\n"
+      << "  float     polar_fnorm_mul; // sqrt(delta) * alpha_lambda (e.g. 2.0f for Cl(3,0) on C^2!)\n"
+      << "};\n"
       << "struct WbAlgDesc {\n"
       << "  const char* slug;\n"
       << "  const char* name;\n"
@@ -810,6 +825,7 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "  bool        direct_leaf;\n"
       << "  uint32_t    num_groups;\n"
       << "  WbBlockGroupDesc groups[8];\n"
+      << "  WbSpinorDesc spinor;\n"
       << "};\n\n"
       << "static constexpr uint32_t WB_NUM_ALGEBRAS = " << targets.size() << "U;\n"
       << "static constexpr WbAlgDesc WB_ALGEBRAS[" << targets.size() << "] = {\n";
@@ -825,7 +841,16 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       out << (g ? ", " : "") << "{" << dstr << ", " << groups[g].mat_n << "U, "
           << groups[g].f_offset << "U, " << groups[g].batch_count << "U}";
     }
-    out << "}},\n";
+    if (has_minimal_spinor_module(t.dec)) {
+      const auto& blk = t.dec.blocks[0];
+      const char* dstr = (blk.div_alg == DivAlg::R) ? "WbDivType::R"
+                       : (blk.div_alg == DivAlg::C) ? "WbDivType::C" : "WbDivType::H";
+      const double fmul = std::sqrt(double(blk.delta)) * blk.scale_alpha;
+      out << "}, {true, " << dstr << ", " << blk.mat_n << "U, " << (blk.mat_n * blk.delta) << "U, "
+          << codegen_detail::fmt_f(blk.scale_alpha) << ", " << codegen_detail::fmt_f(fmul) << "}},\n";
+    } else {
+      out << "}, {false, WbDivType::R, 1U, 0U, 1.0f, 1.0f}},\n";
+    }
   }
   out << "};\n\n"
       << "// ============================================================================\n"
@@ -870,6 +895,13 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "}\n"
       << "inline WbDispatchSpec wb_dispatch_sum_sq_final() {\n"
       << "  return {{1U, 1U, 1U}, {256U, 1U, 1U}, false};\n"
+      << "}\n"
+      << "// Minimal left spinor-module dispatch (e.g. Cl(3,0) ~= M_2(C) acting on C^2 spinors!)\n"
+      << "inline WbDispatchSpec wb_dispatch_spinor_m4(const WbAlgDesc& alg, uint32_t M, uint32_t N_s) {\n"
+      << "  return wb_dispatch_m4(M, N_s * alg.spinor.mat_n, uint32_t(alg.spinor.div_type));\n"
+      << "}\n"
+      << "inline WbDispatchSpec wb_dispatch_spinor_dW_m4(const WbAlgDesc& alg, uint32_t K_s, uint32_t N_s) {\n"
+      << "  return wb_dispatch_m4(K_s * alg.spinor.mat_n, N_s * alg.spinor.mat_n, uint32_t(alg.spinor.div_type));\n"
       << "}\n"
       << "#endif\n";
   return out.str();
@@ -1428,6 +1460,179 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
         out << "      U_out[" << i << " * plane + pos] = " << expr << ";\n";
       }
       out << "    }\n  }\n}\n\n";
+
+      // Minimal Left Spinor-Module Action (e.g. Cl(3,0) ~= M_2(C) acting on C^2 ~= R^4 spinors!)
+      if (has_minimal_spinor_module(t.dec)) {
+        const auto& blk = t.dec.blocks[0];
+        const int n = blk.mat_n, n2 = n * n, delta = blk.delta;
+        const std::string lslug = (blk.div_alg == DivAlg::C) ? "c" : (blk.div_alg == DivAlg::H ? "h" : "r");
+        const double fnorm_sq_mul = double(delta) * blk.scale_alpha * blk.scale_alpha;
+
+        // FP64 Phi-pack helper: W_alg[d, Ks, Ns] -> W_phi[delta, n*Ks, n*Ns]
+        out << "inline void wb_spinor_pack_phi_" << s << "_fp64(const double* W, double* Wp, size_t Ks, size_t Ns) {\n"
+            << "  const size_t plane = Ks * Ns;\n"
+            << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"
+            << "    const size_t pos = r * Ns + c;\n";
+        for (int i = 0; i < d; ++i) out << "    const double x" << i << " = W[" << i << " * plane + pos];\n";
+        for (int comp = 0; comp < delta; ++comp)
+          for (int p = 0; p < n; ++p)
+            for (int q = 0; q < n; ++q) {
+              int row = comp * n2 + p * n + q;
+              std::ostringstream ex; bool first = true;
+              for (int i = 0; i < d; ++i) {
+                double w = M_phi(row, i);
+                if (std::abs(w) < 1e-13) continue;
+                ex << (first ? "" : (w > 0 ? " + " : " - "))
+                   << (first && w < 0 ? "-" : "") << codegen_detail::fmt_d(std::abs(w)) << " * x" << i;
+                first = false;
+              }
+              out << "    Wp[" << (comp * n2) << " * plane + (r * " << n << " + " << p << ") * (Ns * " << n
+                  << ") + (c * " << n << " + " << q << ")] = " << (first ? "0.0" : ex.str()) << ";\n";
+            }
+        out << "  }\n}\n\n";
+
+        // FP64 Spinor Fwd: Y_spin[delta, M, n*Ns] = alpha * X_spin[delta, M, n*Ks] * Phi(W) + beta * Y_spin
+        out << "inline void wb_spinor_fwd_" << s << "_fp64(const double* X, const double* W, double* Y, const WbGemmParams& p) {\n"
+            << "  std::vector<double> Wp(" << d << " * size_t(p.K) * p.N);\n"
+            << "  wb_spinor_pack_phi_" << s << "_fp64(W, Wp.data(), p.K, p.N);\n"
+            << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha, p.beta};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_fwd_" << lslug << "_fp64(X, Wp.data(), Y, gp);\n";
+        }
+        out << "}\n\n";
+
+        // FP64 Spinor Bwd dX: dX[delta, M, n*Ks] = alpha * dY[delta, M, n*Ns] * Phi(W)^† + beta * dX
+        // Note: p = {M, Ns, Ks, alpha, beta} (matches wb_gemm_bwd_dA_*_fp64 convention!)
+        out << "inline void wb_spinor_bwd_dX_" << s << "_fp64(const double* dY, const double* W, double* dX, const WbGemmParams& p) {\n"
+            << "  std::vector<double> Wp(" << d << " * size_t(p.K) * p.N);\n"
+            << "  wb_spinor_pack_phi_" << s << "_fp64(W, Wp.data(), p.K, p.N);\n"
+            << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha, p.beta};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_bwd_dA_" << lslug << "_fp64(dY, Wp.data(), dX, gp);\n";
+        }
+        out << "}\n\n";
+
+        // FP64 Spinor Bwd dW: dW[d, Ks, Ns] = alpha * Phi^T(X^† * dY) + beta * dW
+        // Note: p = {M, Ns, Ks, alpha, beta} (matches wb_gemm_bwd_dB_*_fp64 convention!)
+        out << "inline void wb_spinor_bwd_dW_" << s << "_fp64(const double* X, const double* dY, double* dW, const WbGemmParams& p) {\n"
+            << "  const size_t Ks = p.K, Ns = p.N, plane = Ks * Ns;\n"
+            << "  std::vector<double> Gp(" << d << " * plane, 0.0);\n"
+            << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, 1.0f, 0.0f};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_bwd_dB_" << lslug << "_fp64(X, dY, Gp.data(), gp);\n";
+        }
+        out << "  const double alpha = double(p.alpha), beta = double(p.beta);\n"
+            << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"
+            << "    const size_t pos = r * Ns + c;\n";
+        for (int comp = 0; comp < delta; ++comp)
+          for (int a = 0; a < n; ++a)
+            for (int b = 0; b < n; ++b) {
+              int row = comp * n2 + a * n + b;
+              out << "    const double y" << row << " = Gp[" << (comp * n2) << " * plane + (r * " << n
+                  << " + " << a << ") * (Ns * " << n << ") + (c * " << n << " + " << b << ")];\n";
+            }
+        for (int i = 0; i < d; ++i) {
+          std::ostringstream ex; bool first = true;
+          for (int row = 0; row < d; ++row) {
+            double w = M_out(i, row);  // alpha_lambda * F^T
+            if (std::abs(w) < 1e-13) continue;
+            ex << (first ? "" : (w > 0 ? " + " : " - "))
+               << (first && w < 0 ? "-" : "") << codegen_detail::fmt_d(std::abs(w)) << " * y" << row;
+            first = false;
+          }
+          out << "    { double& dst = dW[" << i << " * plane + pos]; const double v = "
+              << (first ? "0.0" : ex.str()) << "; dst = (beta == 0.0) ? (alpha * v) : (alpha * v + beta * dst); }\n";
+        }
+        out << "  }\n}\n\n";
+
+        // Multi-Core NEON Spinor Fwd / Bwd dX / Bwd dW / PolarNS5
+        out << "inline void wb_spinor_fwd_" << s << "_neon(const float* X, const float* W, float* Y, const WbGemmParams& p) {\n"
+            << "  std::vector<float> Wp(" << d << " * size_t(p.K) * p.N);\n"
+            << "  wb_pack_" << s << "_f32(W, Wp.data(), p.K, p.N);\n"
+            << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha * "
+            << codegen_detail::fmt_f(blk.scale_alpha) << ", p.beta};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_fwd_" << lslug << "_neon(X, Wp.data(), Y, gp);\n";
+        }
+        out << "}\n\n";
+
+        // NEON Bwd dX: p = {M, Ks, Ns, alpha, beta} (output rows=M, output cols=Ks, inner=Ns)
+        out << "inline void wb_spinor_bwd_dX_" << s << "_neon(const float* dY, const float* W, float* dX, const WbGemmParams& p) {\n"
+            << "  std::vector<float> Wp(" << d << " * size_t(p.N) * p.K);\n"
+            << "  wb_pack_" << s << "_f32(W, Wp.data(), p.N, p.K);\n"
+            << "  WbGemmParams gp{p.M, p.N * " << n << "U, p.K * " << n << "U, p.alpha * "
+            << codegen_detail::fmt_f(blk.scale_alpha) << ", p.beta};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_bwd_dA_" << lslug << "_neon(dY, Wp.data(), dX, gp);\n";
+        }
+        out << "}\n\n";
+
+        // NEON Bwd dW: p = {Ks, Ns, M, alpha, beta} (output rows=Ks, output cols=Ns, inner=M)
+        out << "inline void wb_spinor_bwd_dW_" << s << "_neon(const float* X, const float* dY, float* dW, const WbGemmParams& p) {\n"
+            << "  std::vector<float> Gp(" << d << " * size_t(p.M) * p.N, 0.0f);\n"
+            << "  WbGemmParams gp{p.M * " << n << "U, p.N * " << n << "U, p.K, 1.0f, 0.0f};\n";
+        if (blk.div_alg == DivAlg::C || blk.div_alg == DivAlg::H) {
+          out << "  wb_gemm_bwd_dB_" << lslug << "_neon(X, dY, Gp.data(), gp);\n";
+        }
+        out << "  wb_unpack_" << s << "_f32(Gp.data(), dW, p.M, p.N, p.alpha, p.beta);\n"
+            << "}\n\n";
+
+        // Multi-Core NEON C4-POLAR-SPINOR PolarNS5 (fnorm = sqrt(delta) * alpha_lambda * ||W||_F!)
+        out << "inline void wb_spinor_polar_ns5_" << s << "_f32(const float* W_in, float* U_out, size_t Ks, size_t Ns, float eps_ns = 1e-7f) {\n"
+            << "  constexpr float kA = 3.4445f, kB = -4.7750f, kC = 2.0315f;\n"
+            << "  const size_t plane = Ks * Ns, total = size_t(" << d << ") * plane;\n"
+            << "  double sum_sq = 0.0;\n"
+            << "  for (size_t i = 0; i < total; ++i) sum_sq += double(W_in[i]) * double(W_in[i]);\n"
+            << "  const double fnorm = std::sqrt(" << codegen_detail::fmt_d(fnorm_sq_mul) << " * sum_sq);\n"
+            << "  if (fnorm < double(eps_ns)) { std::memset(U_out, 0, total * sizeof(float)); return; }\n"
+            << "  const float inv_f = float(1.0 / (fnorm + double(eps_ns)));\n"
+            << "  std::vector<float> Xp(total, 0.0f);\n"
+            << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"
+            << "    const size_t pos = r * Ns + c;\n";
+        for (int i = 0; i < d; ++i) out << "    const float x" << i << " = inv_f * W_in[" << i << " * plane + pos];\n";
+        for (int comp = 0; comp < delta; ++comp)
+          for (int p = 0; p < n; ++p)
+            for (int q = 0; q < n; ++q) {
+              int row = comp * n2 + p * n + q;
+              out << "    Xp[" << (comp * n2) << " * plane + (r * " << n << " + " << p << ") * (Ns * " << n
+                  << ") + (c * " << n << " + " << q << ")] = "
+                  << codegen_detail::emit_lincomb_expr(M_phi, row, d, "x", "") << ";\n";
+            }
+        out << "  }\n"
+            << "  const size_t bK = Ks * " << n << ", bN = Ns * " << n << ", br = std::min(bK, bN);\n"
+            << "  const size_t brr = size_t(" << delta << ") * br * br;\n"
+            << "  std::vector<float> Xn(total), A(brr), A2(brr), M(brr);\n"
+            << "  for (int it = 0; it < 5; ++it) {\n"
+            << "    if (bK <= bN) {\n"
+            << "      wb_gemm_bwd_dA_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bN), 1.0f, 0.0f});\n"
+            << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bK), uint32_t(bK), uint32_t(bK), 1.0f, 0.0f});\n"
+            << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+            << "      Xn = Xp;\n"
+            << "      wb_gemm_fwd_" << lslug << "_neon(M.data(), Xp.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bK), 1.0f, kA});\n"
+            << "    } else {\n"
+            << "      wb_gemm_bwd_dB_" << lslug << "_neon(Xp.data(), Xp.data(), A.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bK), 1.0f, 0.0f});\n"
+            << "      wb_gemm_fwd_" << lslug << "_neon(A.data(), A.data(), A2.data(), {uint32_t(bN), uint32_t(bN), uint32_t(bN), 1.0f, 0.0f});\n"
+            << "      for (size_t i = 0; i < brr; ++i) M[i] = kB * A[i] + kC * A2[i];\n"
+            << "      Xn = Xp;\n"
+            << "      wb_gemm_fwd_" << lslug << "_neon(Xp.data(), M.data(), Xn.data(), {uint32_t(bK), uint32_t(bN), uint32_t(bN), 1.0f, kA});\n"
+            << "    }\n"
+            << "    Xp.swap(Xn);\n"
+            << "  }\n"
+            << "  for (size_t r = 0; r < Ks; ++r) for (size_t c = 0; c < Ns; ++c) {\n"
+            << "    const size_t pos = r * Ns + c;\n";
+        for (int comp = 0; comp < delta; ++comp)
+          for (int a = 0; a < n; ++a)
+            for (int b = 0; b < n; ++b) {
+              int row = comp * n2 + a * n + b;
+              out << "    const float y" << row << " = Xp[" << (comp * n2) << " * plane + (r * " << n
+                  << " + " << a << ") * (Ns * " << n << ") + (c * " << n << " + " << b << ")];\n";
+            }
+        for (int i = 0; i < d; ++i) {
+          out << "    U_out[" << i << " * plane + pos] = "
+              << codegen_detail::emit_lincomb_expr(M_phi_inv, i, d, "y", "") << ";\n";
+        }
+        out << "  }\n}\n\n";
+      }
     }
   }
 
@@ -1562,6 +1767,86 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       << "  const ulong out_idx = ulong(row) * ulong(D) + ulong(col);\n"
       << "  dst[out_idx] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[out_idx]);\n"
       << "}\n\n"
+      << "// Coalesced float4/half2 S^3 ~= C^2 Minimal Spinor-Module Bridges (Zero F-multiply on activations!)\n"
+      << "// Interleaved AoS [M, K_s, 4] (re0, im0, re1, im1) <-> Complex SoA [2, M, 2*K_s]\n"
+      << "kernel void wb_spinor_aos_to_c2_f16(device const float4* src [[buffer(0)]],\n"
+      << "                                    device half2* dst [[buffer(1)]],\n"
+      << "                                    constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const float4 v = src[idx];\n"
+      << "  dst[idx]          = half2(half(v.x), half(v.z));\n"
+      << "  dst[plane2 + idx] = half2(half(v.y), half(v.w));\n"
+      << "}\n\n"
+      << "kernel void wb_spinor_aos_to_c2_f32(device const float4* src [[buffer(0)]],\n"
+      << "                                    device float2* dst [[buffer(1)]],\n"
+      << "                                    constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const float4 v = src[idx];\n"
+      << "  dst[idx]          = float2(v.x, v.z);\n"
+      << "  dst[plane2 + idx] = float2(v.y, v.w);\n"
+      << "}\n\n"
+      << "kernel void wb_c2_to_spinor_aos_f32(device const float2* src [[buffer(0)]],\n"
+      << "                                    device float4* dst [[buffer(1)]],\n"
+      << "                                    constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                    uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const float2 re = src[idx];\n"
+      << "  const float2 im = src[plane2 + idx];\n"
+      << "  const float4 v = float4(re.x, im.x, re.y, im.y);\n"
+      << "  dst[idx] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[idx]);\n"
+      << "}\n\n"
+      << "// Block-concatenated RM [M, 4*K_s] ([re0|im0|re1|im1]) <-> Complex SoA [2, M, 2*K_s]\n"
+      << "kernel void wb_spinor_rm_to_c2_f16(device const float* src [[buffer(0)]],\n"
+      << "                                   device half2* dst [[buffer(1)]],\n"
+      << "                                   constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                   uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const ulong base = ulong(r) * (ulong(p.K_a) * 4UL) + ulong(k);\n"
+      << "  dst[idx]          = half2(half(src[base + 0UL * p.K_a]), half(src[base + 2UL * p.K_a]));\n"
+      << "  dst[plane2 + idx] = half2(half(src[base + 1UL * p.K_a]), half(src[base + 3UL * p.K_a]));\n"
+      << "}\n\n"
+      << "kernel void wb_spinor_rm_to_c2_f32(device const float* src [[buffer(0)]],\n"
+      << "                                   device float2* dst [[buffer(1)]],\n"
+      << "                                   constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                   uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const ulong base = ulong(r) * (ulong(p.K_a) * 4UL) + ulong(k);\n"
+      << "  dst[idx]          = float2(src[base + 0UL * p.K_a], src[base + 2UL * p.K_a]);\n"
+      << "  dst[plane2 + idx] = float2(src[base + 1UL * p.K_a], src[base + 3UL * p.K_a]);\n"
+      << "}\n\n"
+      << "kernel void wb_c2_to_spinor_rm_f32(device const float2* src [[buffer(0)]],\n"
+      << "                                   device float* dst [[buffer(1)]],\n"
+      << "                                   constant WbBridgeParams& p [[buffer(2)]],\n"
+      << "                                   uint2 gid [[thread_position_in_grid]]) {\n"
+      << "  const uint k = gid.x, r = gid.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const ulong plane2 = ulong(p.M) * ulong(p.K_a);\n"
+      << "  const ulong idx = ulong(r) * ulong(p.K_a) + ulong(k);\n"
+      << "  const float2 re = src[idx], im = src[plane2 + idx];\n"
+      << "  const ulong base = ulong(r) * (ulong(p.K_a) * 4UL) + ulong(k);\n"
+      << "  const float vals[4] = {re.x, im.x, re.y, im.y};\n"
+      << "  for (uint c = 0; c < 4u; ++c) {\n"
+      << "    const ulong off = base + ulong(c) * ulong(p.K_a);\n"
+      << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);\n"
+      << "  }\n"
+      << "}\n\n"
       << "// Portable Metal 3 simdgroup_matrix batched real GEMMs (for R blocks & R[D4])\n";
   codegen_detail::emit_sg_batch_gemm_kernels(out);
 
@@ -1632,8 +1917,15 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
     codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wbunpack_" + s + "_f32", t.dec, PL::SoA, false);
     codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wb_to_rm_" + s + "_f32", t.dec, PL::RM_Split, false);
     codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_wb_to_aos_" + s + "_f32", t.dec, PL::AoS_Interleaved, false);
-    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_polar_pack_" + s + "_f32", "float", "float", t.dec, PL::SoA, true);
+    codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_polar_pack_" + s + "_f32", "float", "float", t.dec, PL::SoA, true, double(d));
     codegen_detail::emit_wedderburn_unpack_kernel_ex(out, "wb_polar_unpack_" + s + "_f32", t.dec, PL::SoA, true);
+    if (has_minimal_spinor_module(t.dec)) {
+      const auto& blk = t.dec.blocks[0];
+      const double fnorm_sq_mul = double(blk.delta) * blk.scale_alpha * blk.scale_alpha;
+      codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_phi_pack_" + s + "_f32", "float", "float", t.dec, PL::SoA, true, 0.0);
+      codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_phi_pack_" + s + "_f32_to_f16", "float", "half", t.dec, PL::SoA, true, 0.0);
+      codegen_detail::emit_wedderburn_pack_kernel_ex(out, "wb_spinor_polar_pack_" + s + "_f32", "float", "float", t.dec, PL::SoA, true, fnorm_sq_mul);
+    }
   }
 
   return out.str();
