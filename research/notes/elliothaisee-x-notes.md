@@ -8,9 +8,9 @@
 | Field | Value |
 | :--- | :--- |
 | **Account** | `https://x.com/ElliotHaisee` |
-| **Last Checked** | `2026-12-27 16:27 CET` (`2026-12-27 15:27 UTC`) |
-| **High-Water Mark Status ID** | `https://x.com/ElliotHaisee/status/2137148907125637362` (`2026-12-27 12:29 CET`) |
-| **Public Repo Status** | None linked as of `2026-12-27 16:27 CET` (`0` replies on thread) |
+| **Last Checked** | `2026-12-27 17:24 CET` (`2026-12-27 16:24 UTC`) |
+| **High-Water Mark Status ID** | Posts: `https://x.com/ElliotHaisee/status/2137148907125637362` (`2026-12-27 12:29 CET`) · Replies: `status/2137196348772597983` (off-topic) |
+| **Public Repo Status** | None linked as of `2026-12-27 17:24 CET` (`0` replies on thread, `569` views; no new compiler/math posts) |
 
 ---
 

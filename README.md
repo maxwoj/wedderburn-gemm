@@ -28,12 +28,15 @@ Its primary downstream consumer is **`CirnoMars`** (`Exp 020+`), where replacing
 
 ## Integration Contract with `CirnoMars`
 
-`wedderburn-gemm` stays strictly isolated from `CirnoMars` as a standalone compiler repo. `CirnoMars` consumes only versioned, self-contained generated artifacts (`generated/wedderburn_*.metal` + `generated/wedderburn_*.h`) after they pass `wedderburn-gemm`'s mandatory `10,000`-product + unaligned-GEMM + finite-difference backward verification suite.
+`wedderburn-gemm` stays strictly isolated from `CirnoMars` as a standalone utility compiler repo synced via two files + self-contained export bundles:
+- **Consumer Spec (`CirnoMars`):** `../MARS/research/specs/wedderburn-gemm-contract.md` (`CONTRACT_VERSION v0.1`)
+- **Producer Dashboard (`wedderburn-gemm`):** [STATUS.md](./STATUS.md) (tracks contract gates `C1`–`C8`, verified tolerances, and latest `exports/cirnomars_v0.1/` bundle SHA-256)
 
 ---
 
 ## Repository Map
 
+- [STATUS.md](./STATUS.md) — **Start here in any new session:** live sync dashboard vs. `CirnoMars` contract `v0.1` + kickoff prompt.
 - [AGENTS.md](./AGENTS.md) — Epistemic hygiene, provenance, verification gates, and mandatory 5-class Hostile Review.
 - [OVERVIEW.md](./OVERVIEW.md) — Compiler pipeline architecture, roofline goals, and `CirnoMars` integration contract.
 - [ROADMAP.md](./ROADMAP.md) — Falsifiable phased roadmap (Phases 0–4).
