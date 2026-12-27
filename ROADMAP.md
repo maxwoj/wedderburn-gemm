@@ -63,6 +63,9 @@
 ## Phase 4A — Minimal Left Spinor-Module Action ($\mathrm{Cl}(3,0) \curvearrowright \mathbb{C}^2$, `v0.4`) (`[PROVEN]` — `Exp 005`)
 - `[PROVEN]` (`Exp 005`, `exports/cirnomars_v0.4/`) Automatic minimal left spinor-module lowering ($M_n(\mathbb{D}) \curvearrowright \mathbb{D}^n$), `float4`/`half2` $S^3 \cong \mathbb{C}^2$ bridges, single-pass `wb_phi_pack_*`, `C4-POLAR-SPINOR` ($s_0 = 2\|W\|_F$), and blind $O(8)$-scrambled `Cl(3,0)_rot ↷ C^2` GPU verification (`0` failures).
 
-## Phase 4B — Extensions (`[HYPOTHESIS]` / `[SPECULATIVE]`)
-- **Next (`Exp 006`):** Non-semisimple / nilpotent algebras with $\mathrm{Rad}(\mathcal{A}) \neq 0$ (Dual Numbers, Dual Quaternions $\mathbb{D}\mathbb{H}$, and Projective Geometric Algebra $\mathrm{Cl}(3,0,1)$ via **Bremner `arXiv:1008.2006`** radical quotient).
+## Phase 4B — Bremner Non-Semisimple Radical Quotient & Skew-Dual Compiler (`[PROVEN]` — `Exp 006`)
+- `[PROVEN]` (`Exp 006`, `src/radical_decomp.hpp`, `tests/test_phase4b_radical.mm`) Dickson–Cartan trace-form radical extraction ($\mathrm{Rad}(\mathcal{A}) = \ker(G)$), orthogonal Levi quotient $\mathcal{S} = \mathcal{A}/\mathcal{N} \to$ Maehara–Murota, polar-orthogonalized free-module generator ($J, \tau \in O(s)$), fail-closed $\mathcal{N}^2 \neq 0$ rejection (`R[x]/(x^3)`), and 3-term Metal 4 GPU codegen for **Dual Numbers** (`d=2`), **Dual Quaternions $\mathbb{D}\mathbb{H}$** (`SE(3)`, `d=8`, `37.29 Eff TF/s`, `8×` wt cut), and **3D PGA $\mathrm{Cl}(3,0,1)$** (`d=16`, **`66.09 Eff TF/s`**, `81%` ALU, **`16×` wt cut**), verified on blind $O(8)/O(16)$-scrambled tensors (`0` failures).
+
+## Phase 5 — Future Extensions (`[HYPOTHESIS]` / `[SPECULATIVE]`)
+- Optional **fused `wb_rad_pack` + `wb_prep`** & persistent radical weight caching for `DH(SE3)` / `3D PGA`.
 - Optional **CUDA / PTX (`sm_89`/`sm_90`/`sm_120`)** backend (deferred per `CirnoMars` Contract Section 8 until `Exp 020b` proves spinor-aligned algebraic width beats Dense outright).

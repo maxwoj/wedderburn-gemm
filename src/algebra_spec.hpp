@@ -314,7 +314,7 @@ inline AlgebraSpec make_dihedral_d4() {
 
 // Negative-test algebras (to prove Stage 0 rejects non-associative / non-*-closed algebras!)
 inline AlgebraSpec make_dual_numbers() {
-  // R[eps]/(eps^2 = 0): associative & unital, but Rad(A) != 0 and NOT *-closed (L_eps^T not in A)!
+  // R[eps]/(eps^2 = 0): associative & unital, Rad(A) = span{eps} (dim 1), N^2 = 0
   AlgebraSpec a;
   a.name = "Dual(eps^2=0)";
   a.dim = 2;
@@ -323,7 +323,57 @@ inline AlgebraSpec make_dual_numbers() {
   a.at(0, 0, 0) = 1.0;
   a.at(0, 1, 1) = 1.0;
   a.at(1, 0, 1) = 1.0;
-  // a.at(1, 1, *) = 0
+  return a;
+}
+
+// Dual Quaternions DH = H[eps]/(eps^2 = 0) (SE(3) 3D rigid-body motions, dim = 8)
+// Basis: idx = 4*e + q for dual grade e in {0, 1}, quaternion component q in {0..3}
+inline AlgebraSpec make_dual_quaternions() {
+  AlgebraSpec h = make_quaternion();
+  AlgebraSpec a;
+  a.name = "DH(SE3)";
+  a.dim = 8;
+  a.basis_names = {"1", "i", "j", "k", "e", "ei", "ej", "ek"};
+  a.T.assign(512, 0.0);
+  for (int e1 = 0; e1 < 2; ++e1) {
+    for (int e2 = 0; e2 < 2; ++e2) {
+      if (e1 + e2 >= 2) continue;  // eps^2 = 0
+      int eo = e1 + e2;
+      for (int q1 = 0; q1 < 4; ++q1)
+        for (int q2 = 0; q2 < 4; ++q2)
+          for (int qo = 0; qo < 4; ++qo)
+            a.at(4 * e1 + q1, 4 * e2 + q2, 4 * eo + qo) = h.at(q1, q2, qo);
+    }
+  }
+  return a;
+}
+
+// 3D Projective Geometric Algebra Cl(3,0,1) (dim = 16):
+// Generators e_1^2 = e_2^2 = e_3^2 = +1 (bits 0..2), degenerate e_0^2 = 0 (bit 3), anticommuting.
+// Non-semisimple: Cl(3,0,1) = Cl(3,0) (+) e_0*Cl(3,0), Rad = e_0*Cl(3,0) (dim 8, Rad^2 = 0)!
+inline AlgebraSpec make_pga3d() {
+  AlgebraSpec a;
+  a.name = "Cl(3,0,1)";
+  a.dim = 16;
+  a.basis_names.resize(16);
+  for (int m = 0; m < 16; ++m) a.basis_names[m] = "b" + std::to_string(m);
+  a.T.assign(16UL * 16 * 16, 0.0);
+  for (int maskA = 0; maskA < 16; ++maskA) {
+    for (int maskB = 0; maskB < 16; ++maskB) {
+      // Degenerate generator e_0 is bit 3: e_0^2 = 0!
+      if (((maskA & maskB) >> 3) & 1) continue;
+      int swaps = 0;
+      for (int bitB = 0; bitB < 4; ++bitB) {
+        if ((maskB >> bitB) & 1) {
+          for (int bitA = bitB + 1; bitA < 4; ++bitA) {
+            if ((maskA >> bitA) & 1) ++swaps;
+          }
+        }
+      }
+      double sign = (swaps % 2 == 0) ? 1.0 : -1.0;
+      a.at(maskA, maskB, maskA ^ maskB) = sign;
+    }
+  }
   return a;
 }
 

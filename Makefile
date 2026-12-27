@@ -18,12 +18,13 @@ BENCH_ALL   := $(BUILD_DIR)/bench_all_algebras
 TEST_SCRAM  := $(BUILD_DIR)/test_scrambled_gpu
 TEST_P3     := $(BUILD_DIR)/test_phase3_v03
 TEST_P4     := $(BUILD_DIR)/test_phase4_spinor_v04
+TEST_P4B    := $(BUILD_DIR)/test_phase4b_radical
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -66,6 +67,9 @@ $(TEST_P3): tests/test_phase3_v03.mm $(EXPORT_V03)/wedderburn_abi.h $(EXPORT_V03
 $(TEST_P4): tests/test_phase4_spinor_v04.mm $(EXPORT_V04)/wedderburn_abi.h $(EXPORT_V04)/wedderburn_cpu.h $(EXPORT_V04)/wedderburn_kernels.metal $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
+$(TEST_P4B): tests/test_phase4b_radical.mm $(CODEGEN_HDR) | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -84,10 +88,13 @@ test-phase3: generate-v03 $(TEST_P3)
 test-phase4: generate-v04 $(TEST_P4)
 	./$(TEST_P4)
 
+test-phase4b: $(TEST_P4B)
+	./$(TEST_P4B)
+
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4 test-scrambled-gpu
+test: test-phase0 test-phase4 test-phase4b test-scrambled-gpu
 
 clean:
 	rm -rf $(BUILD_DIR)
