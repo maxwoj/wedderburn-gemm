@@ -134,13 +134,37 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "  const int tid = int(threadIdx.x);  // 128 threads = 4 warps\n"
         << "  const int warp_id = tid >> 5;\n"
         << "  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;\n"
-        << "  __shared__ __half sA[2][64][24];   // double-buffered, stride 24 halves (48B, 16B aligned)\n"
-        << "  __shared__ __half sB[2][16][72];   // double-buffered, stride 72 halves (144B, 16B aligned)\n"
+        << "  alignas(16) __shared__ __half sA[2][64][24];  // 16B aligned (stride 48B)\n"
+        << "  alignas(16) __shared__ __half sB[2][16][72];  // 16B aligned (stride 144B)\n"
         << "  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;\n"
         << "  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);\n"
         << "  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);\n"
-        << "  const __half hzero = __float2half(0.0f);\n"
-        << "  auto load_tile = [&](int stage, int k0) {\n"
+        << "  const __half hzero = __float2half(0.0f);\n";
+    if (!v.ta && !v.tb) {
+      out << "  const bool fast_vec = (row0 + 64 <= M) && (col0 + 64 <= N) && ((K & 7) == 0) && ((N & 7) == 0) &&\n"
+          << "                        ((reinterpret_cast<uintptr_t>(Ap) & 15U) == 0U) && ((reinterpret_cast<uintptr_t>(Bp) & 15U) == 0U);\n";
+    } else if (!v.ta && v.tb) {
+      out << "  const bool fast_vec = (row0 + 64 <= M) && (col0 + 64 <= N) && ((K & 7) == 0) &&\n"
+          << "                        ((reinterpret_cast<uintptr_t>(Ap) & 15U) == 0U) && ((reinterpret_cast<uintptr_t>(Bp) & 15U) == 0U);\n";
+    } else {
+      out << "  const bool fast_vec = false;\n";
+    }
+    out << "  auto load_tile = [&](int stage, int k0) {\n"
+        << "    if (fast_vec && (k0 + 16 <= K)) {\n"
+        << "      const int ar = tid >> 1, ac = (tid & 1) << 3;\n"
+        << "      wb_cu_ld128(&sA[stage][ar][ac], Ap + size_t(row0 + ar) * size_t(K) + size_t(k0 + ac));\n";
+    if (!v.tb) {
+      out << "      const int br = tid >> 3, bc = (tid & 7) << 3;\n"
+          << "      wb_cu_ld128(&sB[stage][br][bc], Bp + size_t(k0 + br) * size_t(N) + size_t(col0 + bc));\n";
+    } else {
+      out << "      // NT: load 8 contiguous K-elements from Bp[col0+gc, k0..k0+15] via LDG.128 into registers then transpose to sB\n"
+          << "      alignas(16) __half tmpB[8];\n"
+          << "      const int gc = tid >> 1, gk8 = (tid & 1) << 3;\n"
+          << "      wb_cu_ld128(tmpB, Bp + size_t(col0 + gc) * size_t(K) + size_t(k0 + gk8));\n"
+          << "      for (int q = 0; q < 8; ++q) sB[stage][gk8 + q][gc] = tmpB[q];\n";
+    }
+    out << "      return;\n"
+        << "    }\n"
         << "    for (int step = 0; step < 8; ++step) {\n"
         << "      const int idx = tid + step * 128;\n"
         << "      const int ar = idx >> 4, ac = idx & 15;\n"
@@ -160,21 +184,34 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "  int cur = 0;\n"
         << "  for (int k0 = 0; k0 < K; k0 += 16) {\n"
         << "    const int nxt = cur ^ 1;\n"
-        << "    __half regA[8], regB[8];\n"
+        << "    alignas(16) __half regA[8], regB[8];\n"
         << "    const int kn = k0 + 16;\n"
+        << "    const bool vec_nxt = fast_vec && (kn + 16 <= K);\n"
         << "    if (kn < K) {\n"
-        << "      for (int step = 0; step < 8; ++step) {\n"
-        << "        const int idx = tid + step * 128;\n"
-        << "        const int ar = idx >> 4, ac = idx & 15;\n"
-        << "        const int gr = row0 + ar, gk = kn + ac;\n"
-        << "        regA[step] = (gr < M && gk < K) ? Ap["
+        << "      if (vec_nxt) {\n"
+        << "        const int ar = tid >> 1, ac = (tid & 1) << 3;\n"
+        << "        wb_cu_ld128(regA, Ap + size_t(row0 + ar) * size_t(K) + size_t(kn + ac));\n";
+    if (!v.tb) {
+      out << "        const int br = tid >> 3, bc = (tid & 7) << 3;\n"
+          << "        wb_cu_ld128(regB, Bp + size_t(kn + br) * size_t(N) + size_t(col0 + bc));\n";
+    } else {
+      out << "        const int gc = tid >> 1, gk8 = (tid & 1) << 3;\n"
+          << "        wb_cu_ld128(regB, Bp + size_t(col0 + gc) * size_t(K) + size_t(kn + gk8));\n";
+    }
+    out << "      } else {\n"
+        << "        for (int step = 0; step < 8; ++step) {\n"
+        << "          const int idx = tid + step * 128;\n"
+        << "          const int ar = idx >> 4, ac = idx & 15;\n"
+        << "          const int gr = row0 + ar, gk = kn + ac;\n"
+        << "          regA[step] = (gr < M && gk < K) ? Ap["
         << (v.ta ? "size_t(gk) * size_t(M) + size_t(gr)" : "size_t(gr) * size_t(K) + size_t(gk)")
         << "] : hzero;\n"
-        << "        const int br = idx >> 6, bc = idx & 63;\n"
-        << "        const int gkB = kn + br, gcB = col0 + bc;\n"
-        << "        regB[step] = (gkB < K && gcB < N) ? Bp["
+        << "          const int br = idx >> 6, bc = idx & 63;\n"
+        << "          const int gkB = kn + br, gcB = col0 + bc;\n"
+        << "          regB[step] = (gkB < K && gcB < N) ? Bp["
         << (v.tb ? "size_t(gcB) * size_t(K) + size_t(gkB)" : "size_t(gkB) * size_t(N) + size_t(gcB)")
         << "] : hzero;\n"
+        << "        }\n"
         << "      }\n"
         << "    }\n"
         << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;\n"
@@ -188,10 +225,22 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "    nvcuda::wmma::mma_sync(c10, a1, b0, c10);\n"
         << "    nvcuda::wmma::mma_sync(c11, a1, b1, c11);\n"
         << "    if (kn < K) {\n"
-        << "      for (int step = 0; step < 8; ++step) {\n"
-        << "        const int idx = tid + step * 128;\n"
-        << "        sA[nxt][idx >> 4][idx & 15] = regA[step];\n"
-        << "        sB[nxt][idx >> 6][idx & 63] = regB[step];\n"
+        << "      if (vec_nxt) {\n"
+        << "        const int ar = tid >> 1, ac = (tid & 1) << 3;\n"
+        << "        wb_cu_ld128(&sA[nxt][ar][ac], regA);\n";
+    if (!v.tb) {
+      out << "        const int br = tid >> 3, bc = (tid & 7) << 3;\n"
+          << "        wb_cu_ld128(&sB[nxt][br][bc], regB);\n";
+    } else {
+      out << "        const int gc = tid >> 1, gk8 = (tid & 1) << 3;\n"
+          << "        for (int q = 0; q < 8; ++q) sB[nxt][gk8 + q][gc] = regB[q];\n";
+    }
+    out << "      } else {\n"
+        << "        for (int step = 0; step < 8; ++step) {\n"
+        << "          const int idx = tid + step * 128;\n"
+        << "          sA[nxt][idx >> 4][idx & 15] = regA[step];\n"
+        << "          sB[nxt][idx >> 6][idx & 63] = regB[step];\n"
+        << "        }\n"
         << "      }\n"
         << "    }\n"
         << "    __syncthreads();\n"
@@ -413,13 +462,14 @@ inline void emit_cu_wb_pack_kernel(std::ostringstream& out,
           << "src[" << i << "ULL * plane + pos]" << (src_fp16 ? ")" : "") << ";\n";
     }
   }
+  const auto cse_p = codegen_detail::emit_lincomb_block_cse(M_pack, "x", "float", "  ");
+  out << cse_p.decls;
   for (const auto& blk : dec.blocks) {
     const int n = blk.mat_n, n2 = n * n;
     for (int comp = 0; comp < blk.delta; ++comp) {
       for (int p = 0; p < n; ++p)
         for (int q = 0; q < n; ++q) {
           int row = blk.f_offset + comp * n2 + p * n + q;
-          std::string expr = emit_cu_lincomb(M_pack, row, d, "x");
           if (n == 1) {
             out << "  dst[" << row << "ULL * plane + pos] = ";
           } else {
@@ -427,8 +477,8 @@ inline void emit_cu_wb_pack_kernel(std::ostringstream& out,
                 << "ULL + " << p << "ULL) * (size_t(C) * " << n << "ULL) + (size_t(c) * " << n
                 << "ULL + " << q << "ULL)] = ";
           }
-          if (dst_fp16) out << "__float2half(" << expr << ");\n";
-          else          out << expr << ";\n";
+          if (dst_fp16) out << "__float2half(" << cse_p.exprs[row] << ");\n";
+          else          out << cse_p.exprs[row] << ";\n";
         }
     }
   }
@@ -482,15 +532,16 @@ inline void emit_cu_wb_unpack_kernel(std::ostringstream& out,
         }
     }
   }
+  const auto cse_u = codegen_detail::emit_lincomb_block_cse(M_out, "y", "float", "  ");
+  out << cse_u.decls;
   if (rm_output) {
     out << "  const size_t rm_base = size_t(r) * (size_t(C) * " << d << "ULL) + size_t(c);\n";
   }
   for (int i = 0; i < d; ++i) {
-    std::string expr = emit_cu_lincomb(M_out, i, d, "y");
     out << "  {\n"
         << "    const size_t off = " << (rm_output ? ("rm_base + " + std::to_string(i) + "ULL * size_t(C)")
                                                    : (std::to_string(i) + "ULL * plane + pos")) << ";\n"
-        << "    const float v = " << expr << ";\n";
+        << "    const float v = " << cse_u.exprs[i] << ";\n";
     if (polar_phi_inv) {
       out << "    dst[off] = v;\n";
     } else {
@@ -699,7 +750,18 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "#endif\n"
       << "#include <cmath>\n"
       << "#include <cstddef>\n"
-      << "#include <cstdint>\n\n"
+      << "#include <cstdint>\n"
+      << "#include <cstring>\n\n"
+      << "// 128-bit aligned vector load/store (compiles to LDG.E.128 / STS.128 on nvcc; UB-free on host mock!)\n"
+      << "#if defined(__CUDA_ARCH__)\n"
+      << "__device__ __forceinline__ void wb_cu_ld128(__half* dst8, const __half* src8) {\n"
+      << "  *reinterpret_cast<uint4*>(dst8) = *reinterpret_cast<const uint4*>(src8);\n"
+      << "}\n"
+      << "#else\n"
+      << "inline void wb_cu_ld128(__half* dst8, const __half* src8) {\n"
+      << "  std::memcpy(dst8, src8, 16);\n"
+      << "}\n"
+      << "#endif\n\n"
       << "// CUDA Launch-Grid Helpers (prevents CTA/warp mismatch)\n"
       << "inline dim3 wb_cuda_grid_wmma(uint32_t M, uint32_t N, uint32_t z = 1U) {\n"
       << "  return dim3(wb_ceil_div(N, 64U), wb_ceil_div(M, 64U), z);\n"
@@ -817,6 +879,65 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "    const size_t off = base + size_t(c) * size_t(p.K_a);\n"
       << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);\n"
       << "  }\n"
+      << "}\n\n"
+      << "// Phase 6B: CUDA Gauss 3M Spinor Bridges (RM [M, 4*K_s] <-> 3M [3, M, 2*K_s])\n"
+      << "__global__ void wb_cuda_spinor_rm_to_3m_U_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {\n"
+      << "  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;\n"
+      << "  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;\n"
+      << "  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);\n"
+      << "  const float r0 = src[base + 0ULL * p.K_a], i0 = src[base + 1ULL * p.K_a];\n"
+      << "  const float r1 = src[base + 2ULL * p.K_a], i1 = src[base + 3ULL * p.K_a];\n"
+      << "  dst[0ULL * plane + idx2 + 0] = __float2half(r0); dst[0ULL * plane + idx2 + 1] = __float2half(r1);\n"
+      << "  dst[1ULL * plane + idx2 + 0] = __float2half(i0); dst[1ULL * plane + idx2 + 1] = __float2half(i1);\n"
+      << "  dst[2ULL * plane + idx2 + 0] = __float2half(r0 + i0); dst[2ULL * plane + idx2 + 1] = __float2half(r1 + i1);\n"
+      << "}\n\n"
+      << "__global__ void wb_cuda_spinor_rm_to_3m_W_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {\n"
+      << "  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;\n"
+      << "  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;\n"
+      << "  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);\n"
+      << "  const float r0 = src[base + 0ULL * p.K_a], i0 = src[base + 1ULL * p.K_a];\n"
+      << "  const float r1 = src[base + 2ULL * p.K_a], i1 = src[base + 3ULL * p.K_a];\n"
+      << "  dst[0ULL * plane + idx2 + 0] = __float2half(r0 - i0); dst[0ULL * plane + idx2 + 1] = __float2half(r1 - i1);\n"
+      << "  dst[1ULL * plane + idx2 + 0] = __float2half(-r0 - i0); dst[1ULL * plane + idx2 + 1] = __float2half(-r1 - i1);\n"
+      << "  dst[2ULL * plane + idx2 + 0] = __float2half(i0); dst[2ULL * plane + idx2 + 1] = __float2half(i1);\n"
+      << "}\n\n"
+      << "__global__ void wb_cuda_spinor_3m_W_to_rm_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbBridgeParams p) {\n"
+      << "  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;\n"
+      << "  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;\n"
+      << "  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);\n"
+      << "  const float q0a = Q3[0ULL*plane + idx2 + 0], q0b = Q3[0ULL*plane + idx2 + 1];\n"
+      << "  const float q1a = Q3[1ULL*plane + idx2 + 0], q1b = Q3[1ULL*plane + idx2 + 1];\n"
+      << "  const float q2a = Q3[2ULL*plane + idx2 + 0], q2b = Q3[2ULL*plane + idx2 + 1];\n"
+      << "  const float vals[4] = {q0a - q1a, q2a - q0a - q1a, q0b - q1b, q2b - q0b - q1b};\n"
+      << "  for (uint32_t c = 0; c < 4U; ++c) {\n"
+      << "    const size_t off = base + size_t(c) * size_t(p.K_a);\n"
+      << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);\n"
+      << "  }\n"
+      << "}\n\n"
+      << "__global__ void wb_cuda_spinor_3m_U_to_rm_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbBridgeParams p) {\n"
+      << "  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= p.M || k >= p.K_a) return;\n"
+      << "  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;\n"
+      << "  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;\n"
+      << "  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);\n"
+      << "  const float q0a = Q3[0ULL*plane + idx2 + 0], q0b = Q3[0ULL*plane + idx2 + 1];\n"
+      << "  const float q1a = Q3[1ULL*plane + idx2 + 0], q1b = Q3[1ULL*plane + idx2 + 1];\n"
+      << "  const float q2a = Q3[2ULL*plane + idx2 + 0], q2b = Q3[2ULL*plane + idx2 + 1];\n"
+      << "  const float vals[4] = {q0a + q2a, q1a + q2a, q0b + q2b, q1b + q2b};\n"
+      << "  for (uint32_t c = 0; c < 4U; ++c) {\n"
+      << "    const size_t off = base + size_t(c) * size_t(p.K_a);\n"
+      << "    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);\n"
+      << "  }\n"
       << "}\n\n";
 
   // Batched real GEMMs (FP32 + WMMA Tensor Core FP16->FP32)
@@ -855,6 +976,47 @@ inline std::string emit_wedderburn_cuda_cuh(
       detail::emit_cu_wb_pack_kernel(out, "wb_cuda_phi_pack_" + s + "_f32", false, false, t.dec, false, true, 0.0);
       detail::emit_cu_wb_pack_kernel(out, "wb_cuda_phi_pack_" + s + "_f32_to_f16", false, true, t.dec, false, true, 0.0);
       detail::emit_cu_wb_pack_kernel(out, "wb_cuda_spinor_polar_pack_" + s + "_f32", false, false, t.dec, false, true, fmul);
+
+      if (blk.div_alg == DivAlg::C && blk.mat_n == 2) {
+        Mat M_phi = t.dec.F;
+        for (int r = 0; r < d; ++r) for (int c = 0; c < d; ++c) M_phi(r, c) *= blk.scale_alpha;
+        const auto cse_phi = codegen_detail::emit_lincomb_block_cse(M_phi, "x", "float", "  ");
+        out << "__global__ void wb_cuda_phi_pack_3m_" << s << "_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {\n"
+            << "  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+            << "  if (r >= R || c >= C) return;\n"
+            << "  const size_t plane = size_t(R) * size_t(C), pos = size_t(r) * size_t(C) + size_t(c), cplane = 4ULL * plane;\n";
+        for (int i = 0; i < d; ++i) out << "  const float x" << i << " = src[" << i << "ULL * plane + pos];\n";
+        out << cse_phi.decls;
+        for (int k = 0; k < 8; ++k) out << "  const float m" << k << " = " << cse_phi.exprs[k] << ";\n";
+        for (int p = 0; p < 2; ++p) for (int q = 0; q < 2; ++q) {
+          int re = p * 2 + q, im = 4 + p * 2 + q;
+          std::string idx = "(size_t(r) * 2ULL + " + std::to_string(p) + "ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + " + std::to_string(q) + "ULL)";
+          out << "  dst[0ULL * cplane + " << idx << "] = __float2half(m" << re << ");\n"
+              << "  dst[1ULL * cplane + " << idx << "] = __float2half(m" << im << ");\n"
+              << "  dst[2ULL * cplane + " << idx << "] = __float2half(m" << re << " + m" << im << ");\n";
+        }
+        out << "}\n\n";
+
+        Mat M_out(d, d, 0.0);
+        for (int row = 0; row < d; ++row)
+          for (int i = 0; i < d; ++i) M_out(i, row) = t.dec.F(row, i) * blk.scale_alpha;
+        const auto cse_o = codegen_detail::emit_lincomb_block_cse(M_out, "y", "float", "  ");
+        out << "__global__ void wb_cuda_wbunpack_3m_UV_" << s << "_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbGemmParams p) {\n"
+            << "  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+            << "  if (r >= p.M || c >= p.N) return;\n"
+            << "  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c), cplane = 4ULL * plane;\n";
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) {
+          std::string idx = "(size_t(r) * 2ULL + " + std::to_string(a) + "ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + " + std::to_string(b) + "ULL)";
+          out << "  const float y" << (a * 2 + b) << " = Q3[0ULL*cplane + " << idx << "] + Q3[2ULL*cplane + " << idx << "];\n"
+              << "  const float y" << (4 + a * 2 + b) << " = Q3[1ULL*cplane + " << idx << "] + Q3[2ULL*cplane + " << idx << "];\n";
+        }
+        out << cse_o.decls;
+        for (int i = 0; i < d; ++i) {
+          out << "  { const size_t off = " << i << "ULL * plane + pos; const float v = " << cse_o.exprs[i]
+              << "; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }\n";
+        }
+        out << "}\n\n";
+      }
     }
   }
 

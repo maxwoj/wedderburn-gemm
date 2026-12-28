@@ -464,6 +464,17 @@ int main() {
     ef = max_rel(Yrm, Yrm_ref); ok = (ef < 2e-3);
     std::printf("  Cl30->C^2    cublas_f16   | fwd=%.2e [%s]\n", ef, ok ? "PASS" : "FAIL");
     check_gate(ok, "cuBLAS mock Cl30->C^2 failed");
+
+    // Phase 6B: CUDA Gauss 3M Spinor (25% fewer FLOPs via cublas_batch_gemm batch=3!)
+    std::vector<__half> U3(3*M*(2*Ks)), V3(3*(2*Ks)*(2*Ns));
+    std::vector<float> Q3(3*M*(2*Ns));
+    launch_elem(wb_cuda_grid_2d(Ks, M), wb_cuda_block_2d(), [&]() { wb_cuda_spinor_rm_to_3m_U_f16(Xrm.data(), U3.data(), {M, Ks, 4U, 1.0f, 0.0f}); });
+    launch_elem(wb_cuda_grid_2d(Ns, Ks), wb_cuda_block_2d(), [&]() { wb_cuda_phi_pack_3m_cl30_f32_to_f16(Wf.data(), V3.data(), Ks, Ns); });
+    wb_cuda::cublas_batch_gemm(fake_cublas, false, false, true, M, Ns*2U, Ks*2U, 1.0f, U3.data(), V3.data(), 0.0f, Q3.data(), 3U);
+    launch_elem(wb_cuda_grid_2d(Ns, M), wb_cuda_block_2d(), [&]() { wb_cuda_spinor_3m_W_to_rm_f32(Q3.data(), Yrm.data(), {M, Ns, 4U, 1.0f, 0.0f}); });
+    ef = max_rel(Yrm, Yrm_ref); ok = (ef < 2e-3);
+    std::printf("  Cl30->C^2 3M cublas_f16   | fwd=%.2e [%s]\n", ef, ok ? "PASS" : "FAIL");
+    check_gate(ok, "cuBLAS mock Cl30->C^2 Gauss 3M failed");
   }
 
   // [1d] Stage 1B Radical: 3D PGA Cl(3,0,1) (WMMA + cuBLAS plug-in)
