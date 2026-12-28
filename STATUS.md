@@ -13,14 +13,15 @@
   - **Phase 6A (`Exp 010`):** `50/50` CPU/CUDA-mock + `13/13` Metal 4 torture gates + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` suites PASS (`0` warnings, `0` failures); fixed universal $O(d)$-invariant `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`).
   - **Phase 5B (`Exp 009`):** Production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) verified `18/18 PASS` on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
 - **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main`):**
-  - **`exports/cirnomars_v0.5_cuda/`** *(Portable NVIDIA CUDA + optional `cuBLAS` plug-in + On-GPU CUDA `C4-POLAR` `PolarNS5` + full `v0.5` Metal 4 + radical algebras — [MANIFEST.md](./exports/cirnomars_v0.5_cuda/MANIFEST.md))*
-  - **`exports/cirnomars_v0.5/`** *(Adopted by `CirnoMars`! 100% backward-compatible superset of `v0.4` adding vectorized `RM ↔ 8M/3M` bridges, persistent `V_hat` weights, and zero-`Q_hat` fused Direct-RM `QuatH` — **`1.33×–1.48×` faster `QuatH_D2496` `F+B`**, beating `Dense_D2496` outright with `4×` fewer weights!)*:
-    - `wedderburn_abi.h` — SHA-256 `f4e7fa3e40c2de1f7db5d306a18bd3b7bc14df0df1bf7734e74c3a9a9c23536f`
-    - `wedderburn_cpu.h` — SHA-256 `54dc839a69f2c48f1d0bc9136cc307e113d0fb4548a26d9e2fc0d175bb3b1f59`
-    - `wedderburn_kernels.metal` — SHA-256 `199f6431ea4f5098137fcb66fb12f4bf5fa513c6743468da215a45f5841ef4f2`
-    - [MANIFEST.md](./exports/cirnomars_v0.5/MANIFEST.md)
-  - **`exports/cirnomars_v0.4/`** *(integrated into `CirnoMars Exp 020c` `a2cad0b`: `16/16 PASS`, `18.1×` `Opt` speedup, `Spinor_D528` beats Dense!)*
-  - **`exports/cirnomars_v0.1/`–`v0.3/`** *(locked, untouched)*
+  - **`exports/cirnomars_v0.6/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.5` & `v0.5_cuda`, adding Gauss `3M` Spinor `Hyb3M`, `float4` Metal 4 epilogues, ARM64 NEON `W8A8` `SDOT` `M=1` edge decode, Butterfly CSE, universal `scale_alpha`, Stage 1B radicals, and `128-bit` `LDG.E.128` CUDA WMMA + `cuBLAS` plug-in — [MANIFEST.md](./exports/cirnomars_v0.6/MANIFEST.md)):*
+    - `wedderburn_abi.h` — SHA-256 `d50c18e2eb75e26bed45959ed0fc40d1017a7f6b8cf9e567d313a021a029f63d`
+    - `wedderburn_cpu.h` — SHA-256 `3c9de8e9565b4306c005d0002be597212c0f4b349a6772a5ee91f69b429351cf`
+    - `wedderburn_kernels.metal` — SHA-256 `34f5fe0210b6771ad637908adb250ed5c3934b2081e302a0ada912b60b290fac`
+    - `wedderburn_cuda.cuh` — SHA-256 `eed67af22d644c6d169d0971771f09d15b627f936a6a3e18f0abe7877c906b17`
+    - `wedderburn_cuda_cublas.cuh` — SHA-256 `40eaff8ca99b6c440eb37f93da04cbba1ebf3ebc9aad0cc143629a04a2491ce9`
+  - **`exports/cirnomars_v0.5_cuda/`** *(locked Phase 5B CUDA bundle — [MANIFEST.md](./exports/cirnomars_v0.5_cuda/MANIFEST.md))*
+  - **`exports/cirnomars_v0.5/`** *(locked, adopted by `CirnoMars` — [MANIFEST.md](./exports/cirnomars_v0.5/MANIFEST.md))*
+  - **`exports/cirnomars_v0.1/`–`v0.4/`** *(locked, untouched)*
 
 ---
 

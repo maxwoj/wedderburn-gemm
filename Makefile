@@ -12,6 +12,7 @@ EXPORT_V03  := exports/cirnomars_v0.3
 EXPORT_V04  := exports/cirnomars_v0.4
 EXPORT_V05      := exports/cirnomars_v0.5
 EXPORT_V05_CUDA := exports/cirnomars_v0.5_cuda
+EXPORT_V06      := exports/cirnomars_v0.6
 TEST_P0     := $(BUILD_DIR)/test_phase0_wedderburn
 WB_COMPILE  := $(BUILD_DIR)/wb_compile
 ROOFLINE    := $(BUILD_DIR)/roofline_metal
@@ -32,7 +33,7 @@ SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
 CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-cuda roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -62,6 +63,9 @@ generate-v05: $(WB_COMPILE)
 
 generate-v05-cuda: $(WB_COMPILE)
 	./$(WB_COMPILE) $(EXPORT_V05_CUDA) --all --with-radical --cuda
+
+generate-v06: $(WB_COMPILE)
+	./$(WB_COMPILE) $(EXPORT_V06) --all --with-radical --cuda
 
 $(ROOFLINE): benchmarks/roofline_metal.mm | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
@@ -105,7 +109,7 @@ $(TEST_TORT): tests/test_torture_suite.cpp $(BUILD_DIR)/gen_cuda/wedderburn_cuda
 $(TEST_TORT_M): tests/test_torture_metal.mm $(EXPORT_V05)/wedderburn_abi.h $(EXPORT_V05)/wedderburn_cpu.h $(EXPORT_V05)/wedderburn_kernels.metal $(SRC_HEADERS) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
-$(TEST_P6B): tests/test_phase6b_opt.mm $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh $(CODEGEN_HDR) | $(BUILD_DIR)
+$(TEST_P6B): tests/test_phase6b_opt.mm $(EXPORT_V06)/wedderburn_abi.h $(EXPORT_V06)/wedderburn_cpu.h $(EXPORT_V06)/wedderburn_kernels.metal $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
 test-phase0: $(TEST_P0)

@@ -13,8 +13,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "../build/gen_cuda/wedderburn_abi.h"
-#include "../build/gen_cuda/wedderburn_cpu.h"
+#include "../exports/cirnomars_v0.6/wedderburn_abi.h"
+#include "../exports/cirnomars_v0.6/wedderburn_cpu.h"
 #include "../src/codegen.hpp"
 #include "../src/linalg_fp64.hpp"
 #include "../src/maehara_murota.hpp"
@@ -130,12 +130,12 @@ int main() {
     ctx.q = [ctx.dev newCommandQueue];
 
     std::printf("==================================================================================\n");
-    std::printf("  wedderburn-gemm — Phase 6B Optimization Verification & M5 Pro Benchmark Suite\n");
-    std::printf("  Device: %s | Kernels: build/gen_cuda/ (Phase 6B)\n", ctx.dev.name.UTF8String);
+    std::printf("  wedderburn-gemm — Phase 6B (v0.6) Verification & M5 Pro Benchmark Suite\n");
+    std::printf("  Contract: %s | Device: %s | Bundle: exports/cirnomars_v0.6/\n", WB_CONTRACT_VERSION, ctx.dev.name.UTF8String);
     std::printf("==================================================================================\n\n");
 
-    std::ifstream ifs("build/gen_cuda/wedderburn_kernels.metal");
-    if (!ifs) { std::fprintf(stderr, "Cannot open build/gen_cuda/wedderburn_kernels.metal\n"); return 1; }
+    std::ifstream ifs("exports/cirnomars_v0.6/wedderburn_kernels.metal");
+    if (!ifs) { std::fprintf(stderr, "Cannot open exports/cirnomars_v0.6/wedderburn_kernels.metal\n"); return 1; }
     std::stringstream ss; ss << ifs.rdbuf();
     std::string src = ss.str();
     MTLCompileOptions* opts = [MTLCompileOptions new];

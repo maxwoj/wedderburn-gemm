@@ -1,0 +1,3654 @@
+#pragma once
+// ============================================================================
+// wedderburn-gemm — Generated Zero-Dependency Portable NVIDIA CUDA Kernels
+// Contract Version: v0.5-cuda (sm_70..sm_120: T4 / A100 / L4 / 4090 / H100 / B200)
+// Zero external libraries (pure CUDA C++20: <cuda_runtime.h>, <cuda_fp16.h>, <mma.h>)
+// ============================================================================
+
+#include "wedderburn_abi.h"
+#if !defined(WB_CUDA_HOST_MOCK)
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+#endif
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+// 128-bit aligned vector load/store (compiles to LDG.E.128 / STS.128 on nvcc; UB-free on host mock!)
+#if defined(__CUDA_ARCH__)
+__device__ __forceinline__ void wb_cu_ld128(__half* dst8, const __half* src8) {
+  *reinterpret_cast<uint4*>(dst8) = *reinterpret_cast<const uint4*>(src8);
+}
+#else
+inline void wb_cu_ld128(__half* dst8, const __half* src8) {
+  std::memcpy(dst8, src8, 16);
+}
+#endif
+
+// CUDA Launch-Grid Helpers (prevents CTA/warp mismatch)
+inline dim3 wb_cuda_grid_wmma(uint32_t M, uint32_t N, uint32_t z = 1U) {
+  return dim3(wb_ceil_div(N, 64U), wb_ceil_div(M, 64U), z);
+}
+inline dim3 wb_cuda_block_wmma() { return dim3(128U, 1U, 1U); }  // 4 warps
+inline dim3 wb_cuda_grid_fp32(uint32_t M, uint32_t N, uint32_t z = 1U) {
+  return dim3(wb_ceil_div(N, 32U), wb_ceil_div(M, 32U), z);
+}
+inline dim3 wb_cuda_block_fp32() { return dim3(16U, 16U, 1U); }  // 256 threads
+inline dim3 wb_cuda_grid_2d(uint32_t cols, uint32_t rows) {
+  return dim3(wb_ceil_div(cols, 32U), wb_ceil_div(rows, 8U), 1U);
+}
+inline dim3 wb_cuda_block_2d() { return dim3(32U, 8U, 1U); }
+inline dim3 wb_cuda_grid_1d(uint32_t count) {
+  return dim3(wb_ceil_div(count, 256U), 1U, 1U);
+}
+inline dim3 wb_cuda_block_1d() { return dim3(256U, 1U, 1U); }
+
+__global__ void wb_cuda_cast_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t count) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) dst[i] = __float2half(src[i]);
+}
+
+__global__ void wb_cuda_axpby_f32(const float* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst, WbAxpbyParams p) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < p.count) dst[i] = p.a * x[i] + p.b * y[i];
+}
+
+__global__ void wb_cuda_sum_sq_part_f32(const float* __restrict__ src, float* __restrict__ partial, uint32_t count) {
+  __shared__ float sdata[256];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  float acc = 0.0f;
+  for (uint32_t i = blockIdx.x * blockDim.x + tid; i < count; i += stride) {
+    const float v = src[i]; acc += v * v;
+  }
+  sdata[tid] = acc;
+  __syncthreads();
+  for (uint32_t s = 128U; s > 0U; s >>= 1U) {
+    if (tid < s) sdata[tid] += sdata[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0U) partial[blockIdx.x] = sdata[0];
+}
+
+__global__ void wb_cuda_sum_sq_final_f32(const float* __restrict__ partial, float* __restrict__ out_sum, uint32_t num_parts) {
+  __shared__ float sdata[256];
+  const uint32_t tid = threadIdx.x;
+  sdata[tid] = (tid < num_parts) ? partial[tid] : 0.0f;
+  __syncthreads();
+  for (uint32_t s = 128U; s > 0U; s >>= 1U) {
+    if (tid < s) sdata[tid] += sdata[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0U) out_sum[0] = sdata[0];
+}
+
+__global__ void wb_cuda_rm_to_soa_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  const uint32_t D = p.n * p.K_a;
+  if (r >= p.M || col >= D) return;
+  const uint32_t comp = col / p.K_a, k = col - comp * p.K_a;
+  dst[size_t(comp) * size_t(p.M) * size_t(p.K_a) + size_t(r) * size_t(p.K_a) + size_t(k)] = __float2half(src[size_t(r) * size_t(D) + size_t(col)]);
+}
+
+__global__ void wb_cuda_rm_to_soa_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  const uint32_t D = p.n * p.K_a;
+  if (r >= p.M || col >= D) return;
+  const uint32_t comp = col / p.K_a, k = col - comp * p.K_a;
+  dst[size_t(comp) * size_t(p.M) * size_t(p.K_a) + size_t(r) * size_t(p.K_a) + size_t(k)] = src[size_t(r) * size_t(D) + size_t(col)];
+}
+
+__global__ void wb_cuda_soa_to_rm_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  const uint32_t D = p.n * p.K_a;
+  if (r >= p.M || col >= D) return;
+  const uint32_t comp = col / p.K_a, k = col - comp * p.K_a;
+  const float v = src[size_t(comp) * size_t(p.M) * size_t(p.K_a) + size_t(r) * size_t(p.K_a) + size_t(k)];
+  const size_t off = size_t(r) * size_t(D) + size_t(col);
+  dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+}
+
+__global__ void wb_cuda_spinor_rm_to_c2_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  dst[idx2 + 0] = __float2half(src[base + 0ULL * p.K_a]);
+  dst[idx2 + 1] = __float2half(src[base + 2ULL * p.K_a]);
+  dst[plane + idx2 + 0] = __float2half(src[base + 1ULL * p.K_a]);
+  dst[plane + idx2 + 1] = __float2half(src[base + 3ULL * p.K_a]);
+}
+
+__global__ void wb_cuda_spinor_rm_to_c2_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  dst[idx2 + 0] = src[base + 0ULL * p.K_a];
+  dst[idx2 + 1] = src[base + 2ULL * p.K_a];
+  dst[plane + idx2 + 0] = src[base + 1ULL * p.K_a];
+  dst[plane + idx2 + 1] = src[base + 3ULL * p.K_a];
+}
+
+__global__ void wb_cuda_c2_to_spinor_rm_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  const float vals[4] = {src[idx2 + 0], src[plane + idx2 + 0], src[idx2 + 1], src[plane + idx2 + 1]};
+  for (uint32_t c = 0; c < 4U; ++c) {
+    const size_t off = base + size_t(c) * size_t(p.K_a);
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);
+  }
+}
+
+// Phase 6B: CUDA Gauss 3M Spinor Bridges (RM [M, 4*K_s] <-> 3M [3, M, 2*K_s])
+__global__ void wb_cuda_spinor_rm_to_3m_U_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  const float r0 = src[base + 0ULL * p.K_a], i0 = src[base + 1ULL * p.K_a];
+  const float r1 = src[base + 2ULL * p.K_a], i1 = src[base + 3ULL * p.K_a];
+  dst[0ULL * plane + idx2 + 0] = __float2half(r0); dst[0ULL * plane + idx2 + 1] = __float2half(r1);
+  dst[1ULL * plane + idx2 + 0] = __float2half(i0); dst[1ULL * plane + idx2 + 1] = __float2half(i1);
+  dst[2ULL * plane + idx2 + 0] = __float2half(r0 + i0); dst[2ULL * plane + idx2 + 1] = __float2half(r1 + i1);
+}
+
+__global__ void wb_cuda_spinor_rm_to_3m_W_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  const float r0 = src[base + 0ULL * p.K_a], i0 = src[base + 1ULL * p.K_a];
+  const float r1 = src[base + 2ULL * p.K_a], i1 = src[base + 3ULL * p.K_a];
+  dst[0ULL * plane + idx2 + 0] = __float2half(r0 - i0); dst[0ULL * plane + idx2 + 1] = __float2half(r1 - i1);
+  dst[1ULL * plane + idx2 + 0] = __float2half(-r0 - i0); dst[1ULL * plane + idx2 + 1] = __float2half(-r1 - i1);
+  dst[2ULL * plane + idx2 + 0] = __float2half(i0); dst[2ULL * plane + idx2 + 1] = __float2half(i1);
+}
+
+__global__ void wb_cuda_spinor_3m_W_to_rm_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  const float q0a = Q3[0ULL*plane + idx2 + 0], q0b = Q3[0ULL*plane + idx2 + 1];
+  const float q1a = Q3[1ULL*plane + idx2 + 0], q1b = Q3[1ULL*plane + idx2 + 1];
+  const float q2a = Q3[2ULL*plane + idx2 + 0], q2b = Q3[2ULL*plane + idx2 + 1];
+  const float vals[4] = {q0a - q1a, q2a - q0a - q1a, q0b - q1b, q2b - q0b - q1b};
+  for (uint32_t c = 0; c < 4U; ++c) {
+    const size_t off = base + size_t(c) * size_t(p.K_a);
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_spinor_3m_U_to_rm_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || k >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a) * 2ULL;
+  const size_t idx2 = (size_t(r) * size_t(p.K_a) + size_t(k)) * 2ULL;
+  const size_t base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(k);
+  const float q0a = Q3[0ULL*plane + idx2 + 0], q0b = Q3[0ULL*plane + idx2 + 1];
+  const float q1a = Q3[1ULL*plane + idx2 + 0], q1b = Q3[1ULL*plane + idx2 + 1];
+  const float q2a = Q3[2ULL*plane + idx2 + 0], q2b = Q3[2ULL*plane + idx2 + 1];
+  const float vals[4] = {q0a + q2a, q1a + q2a, q0b + q2b, q1b + q2b};
+  for (uint32_t c = 0; c < 4U; ++c) {
+    const size_t off = base + size_t(c) * size_t(p.K_a);
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * vals[c]) : (p.alpha * vals[c] + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_nn_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32;
+  const int col0 = int(blockIdx.x) * 32;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const float* Ap = A + b * size_t(M) * size_t(K);
+  const float* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  __shared__ float sA[32][33];
+  __shared__ float sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);  // 16x16 = 256 threads
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int dy = 0; dy < 32; dy += 16) {
+      for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? Ap[size_t(grA) * size_t(K) + size_t(gkA)] : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+    }
+    __syncthreads();
+    for (int kk = 0; kk < 32; ++kk) {
+      const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+      const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+      acc00 += a0 * b0; acc01 += a0 * b1;
+      acc10 += a1 * b0; acc11 += a1 * b1;
+    }
+    __syncthreads();
+  }
+  const int rs[2] = {row0 + ty, row0 + ty + 16};
+  const int cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      if (rs[i] < M && cs[j] < N) {
+        const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+        const float v = vs[i * 2 + j];
+        Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+      }
+    }
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_nt_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32;
+  const int col0 = int(blockIdx.x) * 32;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const float* Ap = A + b * size_t(M) * size_t(K);
+  const float* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  __shared__ float sA[32][33];
+  __shared__ float sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);  // 16x16 = 256 threads
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int dy = 0; dy < 32; dy += 16) {
+      for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? Ap[size_t(grA) * size_t(K) + size_t(gkA)] : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : 0.0f;
+      }
+    }
+    __syncthreads();
+    for (int kk = 0; kk < 32; ++kk) {
+      const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+      const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+      acc00 += a0 * b0; acc01 += a0 * b1;
+      acc10 += a1 * b0; acc11 += a1 * b1;
+    }
+    __syncthreads();
+  }
+  const int rs[2] = {row0 + ty, row0 + ty + 16};
+  const int cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      if (rs[i] < M && cs[j] < N) {
+        const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+        const float v = vs[i * 2 + j];
+        Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+      }
+    }
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_tn_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32;
+  const int col0 = int(blockIdx.x) * 32;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const float* Ap = A + b * size_t(M) * size_t(K);
+  const float* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  __shared__ float sA[32][33];
+  __shared__ float sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);  // 16x16 = 256 threads
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  for (int k0 = 0; k0 < K; k0 += 32) {
+    for (int dy = 0; dy < 32; dy += 16) {
+      for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? Ap[size_t(gkA) * size_t(M) + size_t(grA)] : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+    }
+    __syncthreads();
+    for (int kk = 0; kk < 32; ++kk) {
+      const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+      const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+      acc00 += a0 * b0; acc01 += a0 * b1;
+      acc10 += a1 * b0; acc11 += a1 * b1;
+    }
+    __syncthreads();
+  }
+  const int rs[2] = {row0 + ty, row0 + ty + 16};
+  const int cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      if (rs[i] < M && cs[j] < N) {
+        const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+        const float v = vs[i * 2 + j];
+        Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+      }
+    }
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_nn_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64;
+  const int col0 = int(blockIdx.x) * 64;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const __half* Ap = A + b * size_t(M) * size_t(K);
+  const __half* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);  // 128 threads = 4 warps
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  alignas(16) __shared__ __half sA[2][64][24];  // 16B aligned (stride 48B)
+  alignas(16) __shared__ __half sB[2][16][72];  // 16B aligned (stride 144B)
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  const bool fast_vec = (row0 + 64 <= M) && (col0 + 64 <= N) && ((K & 7) == 0) && ((N & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(Ap) & 15U) == 0U) && ((reinterpret_cast<uintptr_t>(Bp) & 15U) == 0U);
+  auto load_tile = [&](int stage, int k0) {
+    if (fast_vec && (k0 + 16 <= K)) {
+      const int ar = tid >> 1, ac = (tid & 1) << 3;
+      wb_cu_ld128(&sA[stage][ar][ac], Ap + size_t(row0 + ar) * size_t(K) + size_t(k0 + ac));
+      const int br = tid >> 3, bc = (tid & 7) << 3;
+      wb_cu_ld128(&sB[stage][br][bc], Bp + size_t(k0 + br) * size_t(N) + size_t(col0 + bc));
+      return;
+    }
+    for (int step = 0; step < 8; ++step) {
+      const int idx = tid + step * 128;
+      const int ar = idx >> 4, ac = idx & 15;
+      const int gr = row0 + ar, gk = k0 + ac;
+      sA[stage][ar][ac] = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+      const int br = idx >> 6, bc = idx & 63;
+      const int gkB = k0 + br, gcB = col0 + bc;
+      sB[stage][br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+    }
+  };
+  if (K > 0) load_tile(0, 0);
+  __syncthreads();
+  int cur = 0;
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int nxt = cur ^ 1;
+    alignas(16) __half regA[8], regB[8];
+    const int kn = k0 + 16;
+    const bool vec_nxt = fast_vec && (kn + 16 <= K);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(regA, Ap + size_t(row0 + ar) * size_t(K) + size_t(kn + ac));
+        const int br = tid >> 3, bc = (tid & 7) << 3;
+        wb_cu_ld128(regB, Bp + size_t(kn + br) * size_t(N) + size_t(col0 + bc));
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          const int ar = idx >> 4, ac = idx & 15;
+          const int gr = row0 + ar, gk = kn + ac;
+          regA[step] = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+          const int br = idx >> 6, bc = idx & 63;
+          const int gkB = kn + br, gcB = col0 + bc;
+          regB[step] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+        }
+      }
+    }
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+    nvcuda::wmma::load_matrix_sync(a0, &sA[cur][wy +  0][0], 24);
+    nvcuda::wmma::load_matrix_sync(a1, &sA[cur][wy + 16][0], 24);
+    nvcuda::wmma::load_matrix_sync(b0, &sB[cur][0][wx +  0], 72);
+    nvcuda::wmma::load_matrix_sync(b1, &sB[cur][0][wx + 16], 72);
+    nvcuda::wmma::mma_sync(c00, a0, b0, c00);
+    nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+    nvcuda::wmma::mma_sync(c10, a1, b0, c10);
+    nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(&sA[nxt][ar][ac], regA);
+        const int br = tid >> 3, bc = (tid & 7) << 3;
+        wb_cu_ld128(&sB[nxt][br][bc], regB);
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          sA[nxt][idx >> 4][idx & 15] = regA[step];
+          sB[nxt][idx >> 6][idx & 63] = regB[step];
+        }
+      }
+    }
+    __syncthreads();
+    cur = nxt;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_nt_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64;
+  const int col0 = int(blockIdx.x) * 64;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const __half* Ap = A + b * size_t(M) * size_t(K);
+  const __half* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);  // 128 threads = 4 warps
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  alignas(16) __shared__ __half sA[2][64][24];  // 16B aligned (stride 48B)
+  alignas(16) __shared__ __half sB[2][16][72];  // 16B aligned (stride 144B)
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  const bool fast_vec = (row0 + 64 <= M) && (col0 + 64 <= N) && ((K & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(Ap) & 15U) == 0U) && ((reinterpret_cast<uintptr_t>(Bp) & 15U) == 0U);
+  auto load_tile = [&](int stage, int k0) {
+    if (fast_vec && (k0 + 16 <= K)) {
+      const int ar = tid >> 1, ac = (tid & 1) << 3;
+      wb_cu_ld128(&sA[stage][ar][ac], Ap + size_t(row0 + ar) * size_t(K) + size_t(k0 + ac));
+      // NT: load 8 contiguous K-elements from Bp[col0+gc, k0..k0+15] via LDG.128 into registers then transpose to sB
+      alignas(16) __half tmpB[8];
+      const int gc = tid >> 1, gk8 = (tid & 1) << 3;
+      wb_cu_ld128(tmpB, Bp + size_t(col0 + gc) * size_t(K) + size_t(k0 + gk8));
+      for (int q = 0; q < 8; ++q) sB[stage][gk8 + q][gc] = tmpB[q];
+      return;
+    }
+    for (int step = 0; step < 8; ++step) {
+      const int idx = tid + step * 128;
+      const int ar = idx >> 4, ac = idx & 15;
+      const int gr = row0 + ar, gk = k0 + ac;
+      sA[stage][ar][ac] = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+      const int br = idx >> 6, bc = idx & 63;
+      const int gkB = k0 + br, gcB = col0 + bc;
+      sB[stage][br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : hzero;
+    }
+  };
+  if (K > 0) load_tile(0, 0);
+  __syncthreads();
+  int cur = 0;
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int nxt = cur ^ 1;
+    alignas(16) __half regA[8], regB[8];
+    const int kn = k0 + 16;
+    const bool vec_nxt = fast_vec && (kn + 16 <= K);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(regA, Ap + size_t(row0 + ar) * size_t(K) + size_t(kn + ac));
+        const int gc = tid >> 1, gk8 = (tid & 1) << 3;
+        wb_cu_ld128(regB, Bp + size_t(col0 + gc) * size_t(K) + size_t(kn + gk8));
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          const int ar = idx >> 4, ac = idx & 15;
+          const int gr = row0 + ar, gk = kn + ac;
+          regA[step] = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+          const int br = idx >> 6, bc = idx & 63;
+          const int gkB = kn + br, gcB = col0 + bc;
+          regB[step] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : hzero;
+        }
+      }
+    }
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+    nvcuda::wmma::load_matrix_sync(a0, &sA[cur][wy +  0][0], 24);
+    nvcuda::wmma::load_matrix_sync(a1, &sA[cur][wy + 16][0], 24);
+    nvcuda::wmma::load_matrix_sync(b0, &sB[cur][0][wx +  0], 72);
+    nvcuda::wmma::load_matrix_sync(b1, &sB[cur][0][wx + 16], 72);
+    nvcuda::wmma::mma_sync(c00, a0, b0, c00);
+    nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+    nvcuda::wmma::mma_sync(c10, a1, b0, c10);
+    nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(&sA[nxt][ar][ac], regA);
+        const int gc = tid >> 1, gk8 = (tid & 1) << 3;
+        for (int q = 0; q < 8; ++q) sB[nxt][gk8 + q][gc] = regB[q];
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          sA[nxt][idx >> 4][idx & 15] = regA[step];
+          sB[nxt][idx >> 6][idx & 63] = regB[step];
+        }
+      }
+    }
+    __syncthreads();
+    cur = nxt;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_batch_gemm_tn_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64;
+  const int col0 = int(blockIdx.x) * 64;
+  if (row0 >= M || col0 >= N) return;
+  const size_t b = size_t(blockIdx.z);
+  const __half* Ap = A + b * size_t(M) * size_t(K);
+  const __half* Bp = B + b * size_t(K) * size_t(N);
+  float* Cp = C + b * size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);  // 128 threads = 4 warps
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  alignas(16) __shared__ __half sA[2][64][24];  // 16B aligned (stride 48B)
+  alignas(16) __shared__ __half sB[2][16][72];  // 16B aligned (stride 144B)
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  const bool fast_vec = false;
+  auto load_tile = [&](int stage, int k0) {
+    if (fast_vec && (k0 + 16 <= K)) {
+      const int ar = tid >> 1, ac = (tid & 1) << 3;
+      wb_cu_ld128(&sA[stage][ar][ac], Ap + size_t(row0 + ar) * size_t(K) + size_t(k0 + ac));
+      const int br = tid >> 3, bc = (tid & 7) << 3;
+      wb_cu_ld128(&sB[stage][br][bc], Bp + size_t(k0 + br) * size_t(N) + size_t(col0 + bc));
+      return;
+    }
+    for (int step = 0; step < 8; ++step) {
+      const int idx = tid + step * 128;
+      const int ar = idx >> 4, ac = idx & 15;
+      const int gr = row0 + ar, gk = k0 + ac;
+      sA[stage][ar][ac] = (gr < M && gk < K) ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : hzero;
+      const int br = idx >> 6, bc = idx & 63;
+      const int gkB = k0 + br, gcB = col0 + bc;
+      sB[stage][br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+    }
+  };
+  if (K > 0) load_tile(0, 0);
+  __syncthreads();
+  int cur = 0;
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int nxt = cur ^ 1;
+    alignas(16) __half regA[8], regB[8];
+    const int kn = k0 + 16;
+    const bool vec_nxt = fast_vec && (kn + 16 <= K);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(regA, Ap + size_t(row0 + ar) * size_t(K) + size_t(kn + ac));
+        const int br = tid >> 3, bc = (tid & 7) << 3;
+        wb_cu_ld128(regB, Bp + size_t(kn + br) * size_t(N) + size_t(col0 + bc));
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          const int ar = idx >> 4, ac = idx & 15;
+          const int gr = row0 + ar, gk = kn + ac;
+          regA[step] = (gr < M && gk < K) ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : hzero;
+          const int br = idx >> 6, bc = idx & 63;
+          const int gkB = kn + br, gcB = col0 + bc;
+          regB[step] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+        }
+      }
+    }
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+    nvcuda::wmma::load_matrix_sync(a0, &sA[cur][wy +  0][0], 24);
+    nvcuda::wmma::load_matrix_sync(a1, &sA[cur][wy + 16][0], 24);
+    nvcuda::wmma::load_matrix_sync(b0, &sB[cur][0][wx +  0], 72);
+    nvcuda::wmma::load_matrix_sync(b1, &sB[cur][0][wx + 16], 72);
+    nvcuda::wmma::mma_sync(c00, a0, b0, c00);
+    nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+    nvcuda::wmma::mma_sync(c10, a1, b0, c10);
+    nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+    if (kn < K) {
+      if (vec_nxt) {
+        const int ar = tid >> 1, ac = (tid & 1) << 3;
+        wb_cu_ld128(&sA[nxt][ar][ac], regA);
+        const int br = tid >> 3, bc = (tid & 7) << 3;
+        wb_cu_ld128(&sB[nxt][br][bc], regB);
+      } else {
+        for (int step = 0; step < 8; ++step) {
+          const int idx = tid + step * 128;
+          sA[nxt][idx >> 4][idx & 15] = regA[step];
+          sB[nxt][idx >> 6][idx & 63] = regB[step];
+        }
+      }
+    }
+    __syncthreads();
+    cur = nxt;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// CUDA Algebra: C (dim=2, sig=C)
+// ----------------------------------------------------------------------------
+
+__global__ void wb_cuda_gemm_fwd_c_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(grA) * size_t(K) + size_t(gkA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, -1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, 1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dA_c_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(grA) * size_t(K) + size_t(gkA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, -1.0f);
+      run_pair(1, 0, 1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dB_c_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(gkA) * size_t(M) + size_t(grA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      break;
+    case 1:
+      run_pair(1, 0, -1.0f);
+      run_pair(0, 1, 1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_fwd_c_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, true);
+      break;
+    case 1:
+      run_pair(0, 1, false);
+      run_pair(1, 0, false);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dA_c_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, false);
+      break;
+    case 1:
+      run_pair(0, 1, true);
+      run_pair(1, 0, false);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dB_c_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 2) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, false);
+      break;
+    case 1:
+      run_pair(1, 0, true);
+      run_pair(0, 1, false);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_rm_to_minmul_U_c_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = __float2half(s0);
+  dst[1ULL * plane + pos] = __float2half(s1);
+  dst[2ULL * plane + pos] = __float2half(s0 + s1);
+}
+
+__global__ void wb_cuda_rm_to_minmul_W_c_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = __float2half(s0 - s1);
+  dst[1ULL * plane + pos] = __float2half(-s0 - s1);
+  dst[2ULL * plane + pos] = __float2half(s1);
+}
+
+__global__ void wb_cuda_rm_to_minmul_U_c_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = s0;
+  dst[1ULL * plane + pos] = s1;
+  dst[2ULL * plane + pos] = s0 + s1;
+}
+
+__global__ void wb_cuda_rm_to_minmul_W_c_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = s0 - s1;
+  dst[1ULL * plane + pos] = -s0 - s1;
+  dst[2ULL * plane + pos] = s1;
+}
+
+__global__ void wb_cuda_soa_to_minmul_U_c_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s0;
+  dst[1ULL * stride + size_t(gid)] = s1;
+  dst[2ULL * stride + size_t(gid)] = s0 + s1;
+}
+
+__global__ void wb_cuda_soa_to_minmul_V_c_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = __float2half(s0);
+  dst[1ULL * stride + size_t(gid)] = __float2half(s1);
+  dst[2ULL * stride + size_t(gid)] = __float2half(s0 + s1);
+}
+
+__global__ void wb_cuda_soa_to_minmul_V_c_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s0;
+  dst[1ULL * stride + size_t(gid)] = s1;
+  dst[2ULL * stride + size_t(gid)] = s0 + s1;
+}
+
+__global__ void wb_cuda_soa_to_minmul_W_c_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s0 - s1;
+  dst[1ULL * stride + size_t(gid)] = -s0 - s1;
+  dst[2ULL * stride + size_t(gid)] = s1;
+}
+
+__global__ void wb_cuda_minmul_W_to_rm_c_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float q0 = Q_hat[0ULL * plane + pos];
+  const float q1 = Q_hat[1ULL * plane + pos];
+  const float q2 = Q_hat[2ULL * plane + pos];
+  { const size_t off = rm_base + 0ULL * size_t(p.K_a); const float v = q0 - q1; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 1ULL * size_t(p.K_a); const float v = -q0 - q1 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_minmul_U_to_rm_c_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 2ULL) + size_t(c);
+  const float q0 = Q_hat[0ULL * plane + pos];
+  const float q1 = Q_hat[1ULL * plane + pos];
+  const float q2 = Q_hat[2ULL * plane + pos];
+  { const size_t off = rm_base + 0ULL * size_t(p.K_a); const float v = q0 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 1ULL * size_t(p.K_a); const float v = q1 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_W_c_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q0 - q1; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = -q0 - q1 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_U_c_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q0 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = q1 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_V_c_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q0 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = q1 + q2; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_wbpack_c_f16(
+    const __half* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+}
+
+__global__ void wb_cuda_wbpack_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+}
+
+__global__ void wb_cuda_wbpack_c_f32_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+}
+
+__global__ void wb_cuda_rm_to_wb_c_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 2ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+}
+
+__global__ void wb_cuda_rm_to_wb_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 2ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+}
+
+__global__ void wb_cuda_wbunpack_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = y0;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = y1;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_wb_to_rm_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const size_t rm_base = size_t(r) * (size_t(C) * 2ULL) + size_t(c);
+  {
+    const size_t off = rm_base + 0ULL * size_t(C);
+    const float v = y0;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 1ULL * size_t(C);
+    const float v = y1;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_polar_pack_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const float* __restrict__ sum_sq_buf,
+    WbPolarPackParams p) {
+  const uint32_t R = p.R, C = p.C;
+  const float fnorm = sqrtf(2.0f * sum_sq_buf[0]);
+  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = inv_f * src[0ULL * plane + pos];
+  const float x1 = inv_f * src[1ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+}
+
+__global__ void wb_cuda_polar_unpack_c_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = y0;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = y1;
+    dst[off] = v;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// CUDA Algebra: H (dim=4, sig=H)
+// ----------------------------------------------------------------------------
+
+__global__ void wb_cuda_gemm_fwd_h_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(grA) * size_t(K) + size_t(gkA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, -1.0f);
+      run_pair(2, 2, -1.0f);
+      run_pair(3, 3, -1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, 1.0f);
+      run_pair(2, 3, 1.0f);
+      run_pair(3, 2, -1.0f);
+      break;
+    case 2:
+      run_pair(0, 2, 1.0f);
+      run_pair(1, 3, -1.0f);
+      run_pair(2, 0, 1.0f);
+      run_pair(3, 1, 1.0f);
+      break;
+    case 3:
+      run_pair(0, 3, 1.0f);
+      run_pair(1, 2, 1.0f);
+      run_pair(2, 1, -1.0f);
+      run_pair(3, 0, 1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dA_h_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(grA) * size_t(K) + size_t(gkA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      run_pair(2, 2, 1.0f);
+      run_pair(3, 3, 1.0f);
+      break;
+    case 1:
+      run_pair(1, 0, 1.0f);
+      run_pair(0, 1, -1.0f);
+      run_pair(3, 2, 1.0f);
+      run_pair(2, 3, -1.0f);
+      break;
+    case 2:
+      run_pair(2, 0, 1.0f);
+      run_pair(3, 1, -1.0f);
+      run_pair(0, 2, -1.0f);
+      run_pair(1, 3, 1.0f);
+      break;
+    case 3:
+      run_pair(3, 0, 1.0f);
+      run_pair(2, 1, 1.0f);
+      run_pair(1, 2, -1.0f);
+      run_pair(0, 3, -1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dB_h_fp32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 32, col0 = int(blockIdx.x) * 32;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  __shared__ float sA[32][33], sB[32][33];
+  const int ty = int(threadIdx.y), tx = int(threadIdx.x);
+  float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+  auto run_pair = [&](int cA, int cB, float sgn) {
+    const float* Ap = A + size_t(cA) * sA_p;
+    const float* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+      for (int dy = 0; dy < 32; dy += 16) for (int dx = 0; dx < 32; dx += 16) {
+        const int lr = ty + dy, lc = tx + dx;
+        const int grA = row0 + lr, gkA = k0 + lc;
+        sA[lr][lc] = (grA < M && gkA < K) ? (sgn * Ap[size_t(gkA) * size_t(M) + size_t(grA)]) : 0.0f;
+        const int gkB = k0 + lr, gcB = col0 + lc;
+        sB[lr][lc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : 0.0f;
+      }
+      __syncthreads();
+      for (int kk = 0; kk < 32; ++kk) {
+        const float a0 = sA[ty][kk], a1 = sA[ty + 16][kk];
+        const float b0 = sB[kk][tx], b1 = sB[kk][tx + 16];
+        acc00 += a0 * b0; acc01 += a0 * b1; acc10 += a1 * b0; acc11 += a1 * b1;
+      }
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, 1.0f);
+      run_pair(1, 1, 1.0f);
+      run_pair(2, 2, 1.0f);
+      run_pair(3, 3, 1.0f);
+      break;
+    case 1:
+      run_pair(0, 1, 1.0f);
+      run_pair(1, 0, -1.0f);
+      run_pair(2, 3, -1.0f);
+      run_pair(3, 2, 1.0f);
+      break;
+    case 2:
+      run_pair(0, 2, 1.0f);
+      run_pair(1, 3, 1.0f);
+      run_pair(2, 0, -1.0f);
+      run_pair(3, 1, -1.0f);
+      break;
+    case 3:
+      run_pair(0, 3, 1.0f);
+      run_pair(1, 2, -1.0f);
+      run_pair(2, 1, 1.0f);
+      run_pair(3, 0, -1.0f);
+      break;
+  }
+  float* Cp = C + size_t(plane_out) * sC_p;
+  const int rs[2] = {row0 + ty, row0 + ty + 16}, cs[2] = {col0 + tx, col0 + tx + 16};
+  const float vs[4] = {acc00, acc01, acc10, acc11};
+  for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) if (rs[i] < M && cs[j] < N) {
+    const size_t off = size_t(rs[i]) * size_t(N) + size_t(cs[j]);
+    const float v = vs[i * 2 + j];
+    Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+  }
+}
+
+__global__ void wb_cuda_gemm_fwd_h_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, true);
+      run_pair(2, 2, true);
+      run_pair(3, 3, true);
+      break;
+    case 1:
+      run_pair(0, 1, false);
+      run_pair(1, 0, false);
+      run_pair(2, 3, false);
+      run_pair(3, 2, true);
+      break;
+    case 2:
+      run_pair(0, 2, false);
+      run_pair(1, 3, true);
+      run_pair(2, 0, false);
+      run_pair(3, 1, false);
+      break;
+    case 3:
+      run_pair(0, 3, false);
+      run_pair(1, 2, false);
+      run_pair(2, 1, true);
+      run_pair(3, 0, false);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dA_h_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gr) * size_t(K) + size_t(gk)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gcB) * size_t(K) + size_t(gkB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, false);
+      run_pair(2, 2, false);
+      run_pair(3, 3, false);
+      break;
+    case 1:
+      run_pair(1, 0, false);
+      run_pair(0, 1, true);
+      run_pair(3, 2, false);
+      run_pair(2, 3, true);
+      break;
+    case 2:
+      run_pair(2, 0, false);
+      run_pair(3, 1, true);
+      run_pair(0, 2, true);
+      run_pair(1, 3, false);
+      break;
+    case 3:
+      run_pair(3, 0, false);
+      run_pair(2, 1, false);
+      run_pair(1, 2, true);
+      run_pair(0, 3, true);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_gemm_bwd_dB_h_wmma_f16(
+    const __half* __restrict__ A,
+    const __half* __restrict__ B,
+    float* __restrict__ C,
+    WbGemmParams p) {
+  const int M = int(p.M), N = int(p.N), K = int(p.K);
+  const int row0 = int(blockIdx.y) * 64, col0 = int(blockIdx.x) * 64;
+  const int plane_out = int(blockIdx.z);
+  if (row0 >= M || col0 >= N || plane_out >= 4) return;
+  const size_t sA_p = size_t(M) * size_t(K), sB_p = size_t(K) * size_t(N), sC_p = size_t(M) * size_t(N);
+  const int tid = int(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;
+  __shared__ __half sA[64][24], sB[16][72];
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);
+  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);
+  const __half hzero = __float2half(0.0f);
+  auto run_pair = [&](int cA, int cB, bool neg) {
+    const __half* Ap = A + size_t(cA) * sA_p;
+    const __half* Bp = B + size_t(cB) * sB_p;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+      for (int step = 0; step < 8; ++step) {
+        const int idx = tid + step * 128;
+        const int ar = idx >> 4, ac = idx & 15;
+        const int gr = row0 + ar, gk = k0 + ac;
+        __half va = (gr < M && gk < K) ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : hzero;
+        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;
+        const int br = idx >> 6, bc = idx & 63;
+        const int gkB = k0 + br, gcB = col0 + bc;
+        sB[br][bc] = (gkB < K && gcB < N) ? Bp[size_t(gkB) * size_t(N) + size_t(gcB)] : hzero;
+      }
+      __syncthreads();
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;
+      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);
+      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);
+      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);
+      nvcuda::wmma::load_matrix_sync(b1, &sB[0][wx + 16], 72);
+      nvcuda::wmma::mma_sync(c00, a0, b0, c00); nvcuda::wmma::mma_sync(c01, a0, b1, c01);
+      nvcuda::wmma::mma_sync(c10, a1, b0, c10); nvcuda::wmma::mma_sync(c11, a1, b1, c11);
+      __syncthreads();
+    }
+  };
+  switch (plane_out) {
+    case 0:
+      run_pair(0, 0, false);
+      run_pair(1, 1, false);
+      run_pair(2, 2, false);
+      run_pair(3, 3, false);
+      break;
+    case 1:
+      run_pair(0, 1, false);
+      run_pair(1, 0, true);
+      run_pair(2, 3, true);
+      run_pair(3, 2, false);
+      break;
+    case 2:
+      run_pair(0, 2, false);
+      run_pair(1, 3, false);
+      run_pair(2, 0, true);
+      run_pair(3, 1, true);
+      break;
+    case 3:
+      run_pair(0, 3, false);
+      run_pair(1, 2, true);
+      run_pair(2, 1, false);
+      run_pair(3, 0, true);
+      break;
+  }
+  __shared__ float sC[64][68];
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx +  0], c00, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy +  0][wx + 16], c01, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx +  0], c10, 68, nvcuda::wmma::mem_row_major);
+  nvcuda::wmma::store_matrix_sync(&sC[wy + 16][wx + 16], c11, 68, nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  float* Cp = C + size_t(plane_out) * sC_p;
+  for (int step = 0; step < 32; ++step) {
+    const int idx = tid + step * 128;
+    const int lr = idx >> 6, lc = idx & 63;
+    const int gr = row0 + lr, gc = col0 + lc;
+    if (gr < M && gc < N) {
+      const size_t off = size_t(gr) * size_t(N) + size_t(gc);
+      const float v = sC[lr][lc];
+      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);
+    }
+  }
+}
+
+__global__ void wb_cuda_rm_to_minmul_U_h_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  const float s2 = src[rm_base + 2ULL * size_t(p.K_a)];
+  const float s3 = src[rm_base + 3ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = __float2half(s0 + s1);
+  dst[1ULL * plane + pos] = __float2half(-s2 + s3);
+  dst[2ULL * plane + pos] = __float2half(-s0 + s1);
+  dst[3ULL * plane + pos] = __float2half(s2 + s3);
+  dst[4ULL * plane + pos] = __float2half(s1 + s3);
+  dst[5ULL * plane + pos] = __float2half(s1 - s3);
+  dst[6ULL * plane + pos] = __float2half(s0 + s2);
+  dst[7ULL * plane + pos] = __float2half(s0 - s2);
+}
+
+__global__ void wb_cuda_rm_to_minmul_W_h_f16(const float* __restrict__ src, __half* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  const float s2 = src[rm_base + 2ULL * size_t(p.K_a)];
+  const float s3 = src[rm_base + 3ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = __float2half(s1);
+  dst[1ULL * plane + pos] = __float2half(s0);
+  dst[2ULL * plane + pos] = __float2half(-s2);
+  dst[3ULL * plane + pos] = __float2half(-s3);
+  dst[4ULL * plane + pos] = __float2half(-0.5f * s0 - 0.5f * s1 + 0.5f * s2 + 0.5f * s3);
+  dst[5ULL * plane + pos] = __float2half(-0.5f * s0 - 0.5f * s1 - 0.5f * s2 - 0.5f * s3);
+  dst[6ULL * plane + pos] = __float2half(0.5f * s0 - 0.5f * s1 + 0.5f * s2 - 0.5f * s3);
+  dst[7ULL * plane + pos] = __float2half(0.5f * s0 - 0.5f * s1 - 0.5f * s2 + 0.5f * s3);
+}
+
+__global__ void wb_cuda_rm_to_minmul_U_h_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  const float s2 = src[rm_base + 2ULL * size_t(p.K_a)];
+  const float s3 = src[rm_base + 3ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = s0 + s1;
+  dst[1ULL * plane + pos] = -s2 + s3;
+  dst[2ULL * plane + pos] = -s0 + s1;
+  dst[3ULL * plane + pos] = s2 + s3;
+  dst[4ULL * plane + pos] = s1 + s3;
+  dst[5ULL * plane + pos] = s1 - s3;
+  dst[6ULL * plane + pos] = s0 + s2;
+  dst[7ULL * plane + pos] = s0 - s2;
+}
+
+__global__ void wb_cuda_rm_to_minmul_W_h_f32(const float* __restrict__ src, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float s0 = src[rm_base + 0ULL * size_t(p.K_a)];
+  const float s1 = src[rm_base + 1ULL * size_t(p.K_a)];
+  const float s2 = src[rm_base + 2ULL * size_t(p.K_a)];
+  const float s3 = src[rm_base + 3ULL * size_t(p.K_a)];
+  dst[0ULL * plane + pos] = s1;
+  dst[1ULL * plane + pos] = s0;
+  dst[2ULL * plane + pos] = -s2;
+  dst[3ULL * plane + pos] = -s3;
+  dst[4ULL * plane + pos] = -0.5f * s0 - 0.5f * s1 + 0.5f * s2 + 0.5f * s3;
+  dst[5ULL * plane + pos] = -0.5f * s0 - 0.5f * s1 - 0.5f * s2 - 0.5f * s3;
+  dst[6ULL * plane + pos] = 0.5f * s0 - 0.5f * s1 + 0.5f * s2 - 0.5f * s3;
+  dst[7ULL * plane + pos] = 0.5f * s0 - 0.5f * s1 - 0.5f * s2 + 0.5f * s3;
+}
+
+__global__ void wb_cuda_soa_to_minmul_U_h_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  const float s2 = src[2ULL * stride + size_t(gid)];
+  const float s3 = src[3ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s0 + s1;
+  dst[1ULL * stride + size_t(gid)] = -s2 + s3;
+  dst[2ULL * stride + size_t(gid)] = -s0 + s1;
+  dst[3ULL * stride + size_t(gid)] = s2 + s3;
+  dst[4ULL * stride + size_t(gid)] = s1 + s3;
+  dst[5ULL * stride + size_t(gid)] = s1 - s3;
+  dst[6ULL * stride + size_t(gid)] = s0 + s2;
+  dst[7ULL * stride + size_t(gid)] = s0 - s2;
+}
+
+__global__ void wb_cuda_soa_to_minmul_V_h_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  const float s2 = src[2ULL * stride + size_t(gid)];
+  const float s3 = src[3ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = __float2half(s0 + s1);
+  dst[1ULL * stride + size_t(gid)] = __float2half(s2 - s3);
+  dst[2ULL * stride + size_t(gid)] = __float2half(s2 + s3);
+  dst[3ULL * stride + size_t(gid)] = __float2half(-s0 + s1);
+  dst[4ULL * stride + size_t(gid)] = __float2half(s1 + s2);
+  dst[5ULL * stride + size_t(gid)] = __float2half(s1 - s2);
+  dst[6ULL * stride + size_t(gid)] = __float2half(s0 - s3);
+  dst[7ULL * stride + size_t(gid)] = __float2half(s0 + s3);
+}
+
+__global__ void wb_cuda_soa_to_minmul_V_h_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  const float s2 = src[2ULL * stride + size_t(gid)];
+  const float s3 = src[3ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s0 + s1;
+  dst[1ULL * stride + size_t(gid)] = s2 - s3;
+  dst[2ULL * stride + size_t(gid)] = s2 + s3;
+  dst[3ULL * stride + size_t(gid)] = -s0 + s1;
+  dst[4ULL * stride + size_t(gid)] = s1 + s2;
+  dst[5ULL * stride + size_t(gid)] = s1 - s2;
+  dst[6ULL * stride + size_t(gid)] = s0 - s3;
+  dst[7ULL * stride + size_t(gid)] = s0 + s3;
+}
+
+__global__ void wb_cuda_soa_to_minmul_W_h_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t plane_elems) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= plane_elems) return;
+  const size_t stride = size_t(plane_elems);
+  const float s0 = src[0ULL * stride + size_t(gid)];
+  const float s1 = src[1ULL * stride + size_t(gid)];
+  const float s2 = src[2ULL * stride + size_t(gid)];
+  const float s3 = src[3ULL * stride + size_t(gid)];
+  dst[0ULL * stride + size_t(gid)] = s1;
+  dst[1ULL * stride + size_t(gid)] = s0;
+  dst[2ULL * stride + size_t(gid)] = -s2;
+  dst[3ULL * stride + size_t(gid)] = -s3;
+  dst[4ULL * stride + size_t(gid)] = -0.5f * s0 - 0.5f * s1 + 0.5f * s2 + 0.5f * s3;
+  dst[5ULL * stride + size_t(gid)] = -0.5f * s0 - 0.5f * s1 - 0.5f * s2 - 0.5f * s3;
+  dst[6ULL * stride + size_t(gid)] = 0.5f * s0 - 0.5f * s1 + 0.5f * s2 - 0.5f * s3;
+  dst[7ULL * stride + size_t(gid)] = 0.5f * s0 - 0.5f * s1 - 0.5f * s2 + 0.5f * s3;
+}
+
+__global__ void wb_cuda_minmul_W_to_rm_h_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float q0 = Q_hat[0ULL * plane + pos];
+  const float q1 = Q_hat[1ULL * plane + pos];
+  const float q2 = Q_hat[2ULL * plane + pos];
+  const float q3 = Q_hat[3ULL * plane + pos];
+  const float q4 = Q_hat[4ULL * plane + pos];
+  const float q5 = Q_hat[5ULL * plane + pos];
+  const float q6 = Q_hat[6ULL * plane + pos];
+  const float q7 = Q_hat[7ULL * plane + pos];
+  { const size_t off = rm_base + 0ULL * size_t(p.K_a); const float v = q1 - 0.5f * q4 - 0.5f * q5 + 0.5f * q6 + 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 1ULL * size_t(p.K_a); const float v = q0 - 0.5f * q4 - 0.5f * q5 - 0.5f * q6 - 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 2ULL * size_t(p.K_a); const float v = -q2 + 0.5f * q4 - 0.5f * q5 + 0.5f * q6 - 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 3ULL * size_t(p.K_a); const float v = -q3 + 0.5f * q4 - 0.5f * q5 - 0.5f * q6 + 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_minmul_U_to_rm_h_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbBridgeParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.K_a) return;
+  const size_t plane = size_t(p.M) * size_t(p.K_a);
+  const size_t pos = size_t(r) * size_t(p.K_a) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(p.K_a) * 4ULL) + size_t(c);
+  const float q0 = Q_hat[0ULL * plane + pos];
+  const float q1 = Q_hat[1ULL * plane + pos];
+  const float q2 = Q_hat[2ULL * plane + pos];
+  const float q3 = Q_hat[3ULL * plane + pos];
+  const float q4 = Q_hat[4ULL * plane + pos];
+  const float q5 = Q_hat[5ULL * plane + pos];
+  const float q6 = Q_hat[6ULL * plane + pos];
+  const float q7 = Q_hat[7ULL * plane + pos];
+  { const size_t off = rm_base + 0ULL * size_t(p.K_a); const float v = q0 - q2 + q6 + q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 1ULL * size_t(p.K_a); const float v = q0 + q2 + q4 + q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 2ULL * size_t(p.K_a); const float v = -q1 + q3 + q6 - q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = rm_base + 3ULL * size_t(p.K_a); const float v = q1 + q3 + q4 - q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_W_h_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  const float q3 = Q_hat[3ULL * plane + size_t(gid)];
+  const float q4 = Q_hat[4ULL * plane + size_t(gid)];
+  const float q5 = Q_hat[5ULL * plane + size_t(gid)];
+  const float q6 = Q_hat[6ULL * plane + size_t(gid)];
+  const float q7 = Q_hat[7ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q1 - 0.5f * q4 - 0.5f * q5 + 0.5f * q6 + 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = q0 - 0.5f * q4 - 0.5f * q5 - 0.5f * q6 - 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + size_t(gid); const float v = -q2 + 0.5f * q4 - 0.5f * q5 + 0.5f * q6 - 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + size_t(gid); const float v = -q3 + 0.5f * q4 - 0.5f * q5 - 0.5f * q6 + 0.5f * q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_U_h_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  const float q3 = Q_hat[3ULL * plane + size_t(gid)];
+  const float q4 = Q_hat[4ULL * plane + size_t(gid)];
+  const float q5 = Q_hat[5ULL * plane + size_t(gid)];
+  const float q6 = Q_hat[6ULL * plane + size_t(gid)];
+  const float q7 = Q_hat[7ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q0 - q2 + q6 + q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = q0 + q2 + q4 + q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + size_t(gid); const float v = -q1 + q3 + q6 - q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + size_t(gid); const float v = q1 + q3 + q4 - q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_recombine_V_h_f32(const float* __restrict__ Q_hat, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t plane = size_t(p.M) * size_t(p.N);
+  if (size_t(gid) >= plane) return;
+  const float q0 = Q_hat[0ULL * plane + size_t(gid)];
+  const float q1 = Q_hat[1ULL * plane + size_t(gid)];
+  const float q2 = Q_hat[2ULL * plane + size_t(gid)];
+  const float q3 = Q_hat[3ULL * plane + size_t(gid)];
+  const float q4 = Q_hat[4ULL * plane + size_t(gid)];
+  const float q5 = Q_hat[5ULL * plane + size_t(gid)];
+  const float q6 = Q_hat[6ULL * plane + size_t(gid)];
+  const float q7 = Q_hat[7ULL * plane + size_t(gid)];
+  { const size_t off = 0ULL * plane + size_t(gid); const float v = q0 - q3 + q6 + q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + size_t(gid); const float v = q0 + q3 + q4 + q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + size_t(gid); const float v = q1 + q2 + q4 - q5; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + size_t(gid); const float v = -q1 + q2 - q6 + q7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_wbpack_h_f16(
+    const __half* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+  dst[2ULL * plane + pos] = __float2half(x2);
+  dst[3ULL * plane + pos] = __float2half(x3);
+}
+
+__global__ void wb_cuda_wbpack_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+  dst[2ULL * plane + pos] = x2;
+  dst[3ULL * plane + pos] = x3;
+}
+
+__global__ void wb_cuda_wbpack_h_f32_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+  dst[2ULL * plane + pos] = __float2half(x2);
+  dst[3ULL * plane + pos] = __float2half(x3);
+}
+
+__global__ void wb_cuda_rm_to_wb_h_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 4ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(x1);
+  dst[2ULL * plane + pos] = __float2half(x2);
+  dst[3ULL * plane + pos] = __float2half(x3);
+}
+
+__global__ void wb_cuda_rm_to_wb_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 4ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+  dst[2ULL * plane + pos] = x2;
+  dst[3ULL * plane + pos] = x3;
+}
+
+__global__ void wb_cuda_wbunpack_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = y0;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = y1;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = y2;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_wb_to_rm_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  const size_t rm_base = size_t(r) * (size_t(C) * 4ULL) + size_t(c);
+  {
+    const size_t off = rm_base + 0ULL * size_t(C);
+    const float v = y0;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 1ULL * size_t(C);
+    const float v = y1;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 2ULL * size_t(C);
+    const float v = y2;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 3ULL * size_t(C);
+    const float v = y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_polar_pack_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const float* __restrict__ sum_sq_buf,
+    WbPolarPackParams p) {
+  const uint32_t R = p.R, C = p.C;
+  const float fnorm = sqrtf(4.0f * sum_sq_buf[0]);
+  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = inv_f * src[0ULL * plane + pos];
+  const float x1 = inv_f * src[1ULL * plane + pos];
+  const float x2 = inv_f * src[2ULL * plane + pos];
+  const float x3 = inv_f * src[3ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = x1;
+  dst[2ULL * plane + pos] = x2;
+  dst[3ULL * plane + pos] = x3;
+}
+
+__global__ void wb_cuda_polar_unpack_h_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = y0;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = y1;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = y2;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = y3;
+    dst[off] = v;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// CUDA Algebra: Cl(3,0) (dim=8, sig=M_2(C))
+// ----------------------------------------------------------------------------
+
+__global__ void wb_cuda_wbpack_cl30_f16(
+    const __half* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  const float x4 = __half2float(src[4ULL * plane + pos]);
+  const float x5 = __half2float(src[5ULL * plane + pos]);
+  const float x6 = __half2float(src[6ULL * plane + pos]);
+  const float x7 = __half2float(src[7ULL * plane + pos]);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x0 - 0.707106781f * x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x0 + 0.707106781f * x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x6 - 0.707106781f * x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.707106781f * x6 - 0.707106781f * x7);
+}
+
+__global__ void wb_cuda_wbpack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x0 - 0.707106781f * x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x0 + 0.707106781f * x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x6 - 0.707106781f * x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.707106781f * x6 - 0.707106781f * x7;
+}
+
+__global__ void wb_cuda_wbpack_cl30_f32_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x0 - 0.707106781f * x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x0 + 0.707106781f * x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x6 - 0.707106781f * x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.707106781f * x6 - 0.707106781f * x7);
+}
+
+__global__ void wb_cuda_rm_to_wb_cl30_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  const float x4 = src[rm_base + 4ULL * size_t(C)];
+  const float x5 = src[rm_base + 5ULL * size_t(C)];
+  const float x6 = src[rm_base + 6ULL * size_t(C)];
+  const float x7 = src[rm_base + 7ULL * size_t(C)];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x0 - 0.707106781f * x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x0 + 0.707106781f * x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x6 - 0.707106781f * x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.707106781f * x6 - 0.707106781f * x7);
+}
+
+__global__ void wb_cuda_rm_to_wb_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  const float x4 = src[rm_base + 4ULL * size_t(C)];
+  const float x5 = src[rm_base + 5ULL * size_t(C)];
+  const float x6 = src[rm_base + 6ULL * size_t(C)];
+  const float x7 = src[rm_base + 7ULL * size_t(C)];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x0 - 0.707106781f * x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.706465149f * x2 + 0.706465149f * x3 - 0.0301163398f * x4 + 0.0301163398f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.706465149f * x2 - 0.706465149f * x3 - 0.0301163398f * x4 - 0.0301163398f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x0 + 0.707106781f * x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x6 - 0.707106781f * x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.0301163398f * x2 + 0.0301163398f * x3 + 0.706465149f * x4 - 0.706465149f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.0301163398f * x2 + 0.0301163398f * x3 - 0.706465149f * x4 - 0.706465149f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.707106781f * x6 - 0.707106781f * x7;
+}
+
+__global__ void wb_cuda_wbunpack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y1 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y2 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y3 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = -y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = -0.999092594f * y1 - 0.999092594f * y2 - 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = 0.999092594f * y1 - 0.999092594f * y2 + 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 4ULL * plane + pos;
+    const float v = -0.0425909362f * y1 - 0.0425909362f * y2 + 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 5ULL * plane + pos;
+    const float v = 0.0425909362f * y1 - 0.0425909362f * y2 - 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 6ULL * plane + pos;
+    const float v = y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 7ULL * plane + pos;
+    const float v = -y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_wb_to_rm_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const float y0 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y1 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y2 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y3 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  {
+    const size_t off = rm_base + 0ULL * size_t(C);
+    const float v = y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 1ULL * size_t(C);
+    const float v = -y0 + y3;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 2ULL * size_t(C);
+    const float v = -0.999092594f * y1 - 0.999092594f * y2 - 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 3ULL * size_t(C);
+    const float v = 0.999092594f * y1 - 0.999092594f * y2 + 0.0425909362f * y5 + 0.0425909362f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 4ULL * size_t(C);
+    const float v = -0.0425909362f * y1 - 0.0425909362f * y2 + 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 5ULL * size_t(C);
+    const float v = 0.0425909362f * y1 - 0.0425909362f * y2 - 0.999092594f * y5 - 0.999092594f * y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 6ULL * size_t(C);
+    const float v = y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 7ULL * size_t(C);
+    const float v = -y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_polar_pack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const float* __restrict__ sum_sq_buf,
+    WbPolarPackParams p) {
+  const uint32_t R = p.R, C = p.C;
+  const float fnorm = sqrtf(8.0f * sum_sq_buf[0]);
+  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = inv_f * src[0ULL * plane + pos];
+  const float x1 = inv_f * src[1ULL * plane + pos];
+  const float x2 = inv_f * src[2ULL * plane + pos];
+  const float x3 = inv_f * src[3ULL * plane + pos];
+  const float x4 = inv_f * src[4ULL * plane + pos];
+  const float x5 = inv_f * src[5ULL * plane + pos];
+  const float x6 = inv_f * src[6ULL * plane + pos];
+  const float x7 = inv_f * src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x0 - x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.999092594f * x2 + 0.999092594f * x3 - 0.0425909362f * x4 + 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.999092594f * x2 - 0.999092594f * x3 - 0.0425909362f * x4 - 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = x0 + x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x6 - x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.0425909362f * x2 + 0.0425909362f * x3 + 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.0425909362f * x2 + 0.0425909362f * x3 - 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -x6 - x7;
+}
+
+__global__ void wb_cuda_polar_unpack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y1 = src[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y2 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y3 = src[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = 0.5f * y0 + 0.5f * y3;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = -0.5f * y0 + 0.5f * y3;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = -0.499546297f * y1 - 0.499546297f * y2 - 0.0212954681f * y5 + 0.0212954681f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = 0.499546297f * y1 - 0.499546297f * y2 + 0.0212954681f * y5 + 0.0212954681f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 4ULL * plane + pos;
+    const float v = -0.0212954681f * y1 - 0.0212954681f * y2 + 0.499546297f * y5 - 0.499546297f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 5ULL * plane + pos;
+    const float v = 0.0212954681f * y1 - 0.0212954681f * y2 - 0.499546297f * y5 - 0.499546297f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 6ULL * plane + pos;
+    const float v = 0.5f * y4 - 0.5f * y7;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 7ULL * plane + pos;
+    const float v = -0.5f * y4 - 0.5f * y7;
+    dst[off] = v;
+  }
+}
+
+__global__ void wb_cuda_phi_pack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x0 - x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.999092594f * x2 + 0.999092594f * x3 - 0.0425909362f * x4 + 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.999092594f * x2 - 0.999092594f * x3 - 0.0425909362f * x4 - 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = x0 + x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x6 - x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.0425909362f * x2 + 0.0425909362f * x3 + 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.0425909362f * x2 + 0.0425909362f * x3 - 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -x6 - x7;
+}
+
+__global__ void wb_cuda_phi_pack_cl30_f32_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(x0 - x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.999092594f * x2 + 0.999092594f * x3 - 0.0425909362f * x4 + 0.0425909362f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.999092594f * x2 - 0.999092594f * x3 - 0.0425909362f * x4 - 0.0425909362f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(x0 + x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(x6 - x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.0425909362f * x2 + 0.0425909362f * x3 + 0.999092594f * x4 - 0.999092594f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.0425909362f * x2 + 0.0425909362f * x3 - 0.999092594f * x4 - 0.999092594f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-x6 - x7);
+}
+
+__global__ void wb_cuda_spinor_polar_pack_cl30_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const float* __restrict__ sum_sq_buf,
+    WbPolarPackParams p) {
+  const uint32_t R = p.R, C = p.C;
+  const float fnorm = sqrtf(4.0f * sum_sq_buf[0]);
+  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = inv_f * src[0ULL * plane + pos];
+  const float x1 = inv_f * src[1ULL * plane + pos];
+  const float x2 = inv_f * src[2ULL * plane + pos];
+  const float x3 = inv_f * src[3ULL * plane + pos];
+  const float x4 = inv_f * src[4ULL * plane + pos];
+  const float x5 = inv_f * src[5ULL * plane + pos];
+  const float x6 = inv_f * src[6ULL * plane + pos];
+  const float x7 = inv_f * src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x0 - x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.999092594f * x2 + 0.999092594f * x3 - 0.0425909362f * x4 + 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.999092594f * x2 - 0.999092594f * x3 - 0.0425909362f * x4 - 0.0425909362f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = x0 + x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x6 - x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.0425909362f * x2 + 0.0425909362f * x3 + 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.0425909362f * x2 + 0.0425909362f * x3 - 0.999092594f * x4 - 0.999092594f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -x6 - x7;
+}
+
+__global__ void wb_cuda_phi_pack_3m_cl30_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C), pos = size_t(r) * size_t(C) + size_t(c), cplane = 4ULL * plane;
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  const float m0 = x0 - x1;
+  const float m1 = -0.999092594f * x2 + 0.999092594f * x3 - 0.0425909362f * x4 + 0.0425909362f * x5;
+  const float m2 = -0.999092594f * x2 - 0.999092594f * x3 - 0.0425909362f * x4 - 0.0425909362f * x5;
+  const float m3 = x0 + x1;
+  const float m4 = x6 - x7;
+  const float m5 = -0.0425909362f * x2 + 0.0425909362f * x3 + 0.999092594f * x4 - 0.999092594f * x5;
+  const float m6 = 0.0425909362f * x2 + 0.0425909362f * x3 - 0.999092594f * x4 - 0.999092594f * x5;
+  const float m7 = -x6 - x7;
+  dst[0ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m0);
+  dst[1ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m4);
+  dst[2ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m0 + m4);
+  dst[0ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m1);
+  dst[1ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m5);
+  dst[2ULL * cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m1 + m5);
+  dst[0ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m2);
+  dst[1ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m6);
+  dst[2ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(m2 + m6);
+  dst[0ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m3);
+  dst[1ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m7);
+  dst[2ULL * cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(m3 + m7);
+}
+
+__global__ void wb_cuda_wbunpack_3m_UV_cl30_f32(const float* __restrict__ Q3, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.N) return;
+  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c), cplane = 4ULL * plane;
+  const float y0 = Q3[0ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y4 = Q3[1ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y1 = Q3[0ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y5 = Q3[1ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y2 = Q3[0ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y6 = Q3[1ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y3 = Q3[0ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y7 = Q3[1ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] + Q3[2ULL*cplane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  { const size_t off = 0ULL * plane + pos; const float v = y0 + y3; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + pos; const float v = -y0 + y3; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + pos; const float v = -0.999092594f * y1 - 0.999092594f * y2 - 0.0425909362f * y5 + 0.0425909362f * y6; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + pos; const float v = 0.999092594f * y1 - 0.999092594f * y2 + 0.0425909362f * y5 + 0.0425909362f * y6; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 4ULL * plane + pos; const float v = -0.0425909362f * y1 - 0.0425909362f * y2 + 0.999092594f * y5 - 0.999092594f * y6; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 5ULL * plane + pos; const float v = 0.0425909362f * y1 - 0.0425909362f * y2 - 0.999092594f * y5 - 0.999092594f * y6; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 6ULL * plane + pos; const float v = y4 - y7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 7ULL * plane + pos; const float v = -y4 - y7; dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+// ----------------------------------------------------------------------------
+// CUDA Algebra: R[D4] (dim=8, sig=R + R + R + R + M_2(R))
+// ----------------------------------------------------------------------------
+
+__global__ void wb_cuda_wbpack_d4_f16(
+    const __half* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  const float x4 = __half2float(src[4ULL * plane + pos]);
+  const float x5 = __half2float(src[5ULL * plane + pos]);
+  const float x6 = __half2float(src[6ULL * plane + pos]);
+  const float x7 = __half2float(src[7ULL * plane + pos]);
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 - 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[1ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 + 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[2ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 + 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[3ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 - 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.5f * x0 - 0.5f * x2 - 0.332182725f * bt_4 + 0.373703943f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x1 - 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.5f * x1 + 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x0 - 0.5f * x2 + 0.332182725f * bt_4 - 0.373703943f * bt_5);
+}
+
+__global__ void wb_cuda_wbpack_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = 0.353553391f * bt_0 - 0.353553391f * bt_1 - 0.353553391f * bt_2 + 0.353553391f * bt_3;
+  dst[1ULL * plane + pos] = 0.353553391f * bt_0 + 0.353553391f * bt_1 + 0.353553391f * bt_2 + 0.353553391f * bt_3;
+  dst[2ULL * plane + pos] = 0.353553391f * bt_0 - 0.353553391f * bt_1 + 0.353553391f * bt_2 - 0.353553391f * bt_3;
+  dst[3ULL * plane + pos] = 0.353553391f * bt_0 + 0.353553391f * bt_1 - 0.353553391f * bt_2 - 0.353553391f * bt_3;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.5f * x0 - 0.5f * x2 - 0.332182725f * bt_4 + 0.373703943f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.5f * x1 - 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.5f * x1 + 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.5f * x0 - 0.5f * x2 + 0.332182725f * bt_4 - 0.373703943f * bt_5;
+}
+
+__global__ void wb_cuda_wbpack_d4_f32_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 - 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[1ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 + 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[2ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 + 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[3ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 - 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.5f * x0 - 0.5f * x2 - 0.332182725f * bt_4 + 0.373703943f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x1 - 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.5f * x1 + 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x0 - 0.5f * x2 + 0.332182725f * bt_4 - 0.373703943f * bt_5);
+}
+
+__global__ void wb_cuda_rm_to_wb_d4_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  const float x4 = src[rm_base + 4ULL * size_t(C)];
+  const float x5 = src[rm_base + 5ULL * size_t(C)];
+  const float x6 = src[rm_base + 6ULL * size_t(C)];
+  const float x7 = src[rm_base + 7ULL * size_t(C)];
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 - 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[1ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 + 0.353553391f * bt_2 + 0.353553391f * bt_3);
+  dst[2ULL * plane + pos] = __float2half(0.353553391f * bt_0 - 0.353553391f * bt_1 + 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[3ULL * plane + pos] = __float2half(0.353553391f * bt_0 + 0.353553391f * bt_1 - 0.353553391f * bt_2 - 0.353553391f * bt_3);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.5f * x0 - 0.5f * x2 - 0.332182725f * bt_4 + 0.373703943f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x1 - 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.5f * x1 + 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.5f * x0 - 0.5f * x2 + 0.332182725f * bt_4 - 0.373703943f * bt_5);
+}
+
+__global__ void wb_cuda_rm_to_wb_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  const float x0 = src[rm_base + 0ULL * size_t(C)];
+  const float x1 = src[rm_base + 1ULL * size_t(C)];
+  const float x2 = src[rm_base + 2ULL * size_t(C)];
+  const float x3 = src[rm_base + 3ULL * size_t(C)];
+  const float x4 = src[rm_base + 4ULL * size_t(C)];
+  const float x5 = src[rm_base + 5ULL * size_t(C)];
+  const float x6 = src[rm_base + 6ULL * size_t(C)];
+  const float x7 = src[rm_base + 7ULL * size_t(C)];
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = 0.353553391f * bt_0 - 0.353553391f * bt_1 - 0.353553391f * bt_2 + 0.353553391f * bt_3;
+  dst[1ULL * plane + pos] = 0.353553391f * bt_0 + 0.353553391f * bt_1 + 0.353553391f * bt_2 + 0.353553391f * bt_3;
+  dst[2ULL * plane + pos] = 0.353553391f * bt_0 - 0.353553391f * bt_1 + 0.353553391f * bt_2 - 0.353553391f * bt_3;
+  dst[3ULL * plane + pos] = 0.353553391f * bt_0 + 0.353553391f * bt_1 - 0.353553391f * bt_2 - 0.353553391f * bt_3;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.5f * x0 - 0.5f * x2 - 0.332182725f * bt_4 + 0.373703943f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.5f * x1 - 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.5f * x1 + 0.5f * x3 - 0.373703943f * bt_4 - 0.332182725f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.5f * x0 - 0.5f * x2 + 0.332182725f * bt_4 - 0.373703943f * bt_5;
+}
+
+__global__ void wb_cuda_wbunpack_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float bt_0 = y0 + y1;
+  const float bt_1 = y2 + y3;
+  const float bt_2 = y0 - y1;
+  const float bt_3 = y2 - y3;
+  const float bt_4 = y4 - y7;
+  const float bt_5 = y5 + y6;
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = bt_0 + bt_1 + y4 + y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = -bt_2 - bt_3 + y5 - y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = bt_0 + bt_1 - y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = -bt_2 - bt_3 - y5 + y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 4ULL * plane + pos;
+    const float v = -bt_2 + bt_3 - 0.66436545f * bt_4 - 0.747407886f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 5ULL * plane + pos;
+    const float v = bt_0 - bt_1 + 0.747407886f * bt_4 - 0.66436545f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 6ULL * plane + pos;
+    const float v = -bt_2 + bt_3 + 0.66436545f * bt_4 + 0.747407886f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = 7ULL * plane + pos;
+    const float v = bt_0 - bt_1 - 0.747407886f * bt_4 + 0.66436545f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_wb_to_rm_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbBridgeParams p) {
+  const uint32_t R = p.M, C = p.K_a;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float bt_0 = y0 + y1;
+  const float bt_1 = y2 + y3;
+  const float bt_2 = y0 - y1;
+  const float bt_3 = y2 - y3;
+  const float bt_4 = y4 - y7;
+  const float bt_5 = y5 + y6;
+  const size_t rm_base = size_t(r) * (size_t(C) * 8ULL) + size_t(c);
+  {
+    const size_t off = rm_base + 0ULL * size_t(C);
+    const float v = bt_0 + bt_1 + y4 + y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 1ULL * size_t(C);
+    const float v = -bt_2 - bt_3 + y5 - y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 2ULL * size_t(C);
+    const float v = bt_0 + bt_1 - y4 - y7;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 3ULL * size_t(C);
+    const float v = -bt_2 - bt_3 - y5 + y6;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 4ULL * size_t(C);
+    const float v = -bt_2 + bt_3 - 0.66436545f * bt_4 - 0.747407886f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 5ULL * size_t(C);
+    const float v = bt_0 - bt_1 + 0.747407886f * bt_4 - 0.66436545f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 6ULL * size_t(C);
+    const float v = -bt_2 + bt_3 + 0.66436545f * bt_4 + 0.747407886f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+  {
+    const size_t off = rm_base + 7ULL * size_t(C);
+    const float v = bt_0 - bt_1 - 0.747407886f * bt_4 + 0.66436545f * bt_5;
+    dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]);
+  }
+}
+
+__global__ void wb_cuda_polar_pack_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const float* __restrict__ sum_sq_buf,
+    WbPolarPackParams p) {
+  const uint32_t R = p.R, C = p.C;
+  const float fnorm = sqrtf(8.0f * sum_sq_buf[0]);
+  const float inv_f = (fnorm < p.eps_ns) ? 0.0f : (1.0f / (fnorm + p.eps_ns));
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = inv_f * src[0ULL * plane + pos];
+  const float x1 = inv_f * src[1ULL * plane + pos];
+  const float x2 = inv_f * src[2ULL * plane + pos];
+  const float x3 = inv_f * src[3ULL * plane + pos];
+  const float x4 = inv_f * src[4ULL * plane + pos];
+  const float x5 = inv_f * src[5ULL * plane + pos];
+  const float x6 = inv_f * src[6ULL * plane + pos];
+  const float x7 = inv_f * src[7ULL * plane + pos];
+  const float bt_0 = x0 + x2;
+  const float bt_1 = x1 + x3;
+  const float bt_2 = x4 + x6;
+  const float bt_3 = x5 + x7;
+  const float bt_4 = x4 - x6;
+  const float bt_5 = x5 - x7;
+  dst[0ULL * plane + pos] = bt_0 - bt_1 - bt_2 + bt_3;
+  dst[1ULL * plane + pos] = bt_0 + bt_1 + bt_2 + bt_3;
+  dst[2ULL * plane + pos] = bt_0 - bt_1 + bt_2 - bt_3;
+  dst[3ULL * plane + pos] = bt_0 + bt_1 - bt_2 - bt_3;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = x0 - x2 - 0.66436545f * bt_4 + 0.747407886f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = x1 - x3 - 0.747407886f * bt_4 - 0.66436545f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -x1 + x3 - 0.747407886f * bt_4 - 0.66436545f * bt_5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = x0 - x2 + 0.66436545f * bt_4 - 0.747407886f * bt_5;
+}
+
+__global__ void wb_cuda_polar_unpack_d4_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    WbGemmParams p) {
+  const uint32_t R = p.M, C = p.N;
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float y0 = src[0ULL * plane + pos];
+  const float y1 = src[1ULL * plane + pos];
+  const float y2 = src[2ULL * plane + pos];
+  const float y3 = src[3ULL * plane + pos];
+  const float y4 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y5 = src[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float y6 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float y7 = src[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float bt_0 = y0 + y1;
+  const float bt_1 = y2 + y3;
+  const float bt_2 = y0 - y1;
+  const float bt_3 = y2 - y3;
+  const float bt_4 = y4 - y7;
+  const float bt_5 = y5 + y6;
+  {
+    const size_t off = 0ULL * plane + pos;
+    const float v = 0.125f * bt_0 + 0.125f * bt_1 + 0.25f * y4 + 0.25f * y7;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 1ULL * plane + pos;
+    const float v = -0.125f * bt_2 - 0.125f * bt_3 + 0.25f * y5 - 0.25f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 2ULL * plane + pos;
+    const float v = 0.125f * bt_0 + 0.125f * bt_1 - 0.25f * y4 - 0.25f * y7;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 3ULL * plane + pos;
+    const float v = -0.125f * bt_2 - 0.125f * bt_3 - 0.25f * y5 + 0.25f * y6;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 4ULL * plane + pos;
+    const float v = -0.125f * bt_2 + 0.125f * bt_3 - 0.166091363f * bt_4 - 0.186851972f * bt_5;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 5ULL * plane + pos;
+    const float v = 0.125f * bt_0 - 0.125f * bt_1 + 0.186851972f * bt_4 - 0.166091363f * bt_5;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 6ULL * plane + pos;
+    const float v = -0.125f * bt_2 + 0.125f * bt_3 + 0.166091363f * bt_4 + 0.186851972f * bt_5;
+    dst[off] = v;
+  }
+  {
+    const size_t off = 7ULL * plane + pos;
+    const float v = 0.125f * bt_0 - 0.125f * bt_1 - 0.186851972f * bt_4 + 0.166091363f * bt_5;
+    dst[off] = v;
+  }
+}
+
+__global__ void wb_cuda_rad_pack0_dual_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x0);
+}
+
+__global__ void wb_cuda_rad_pack1_dual_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x1);
+}
+
+__global__ void wb_cuda_rad_pack0_dual_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+}
+
+__global__ void wb_cuda_rad_pack1_dual_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x1 = src[1ULL * plane + pos];
+  dst[0ULL * plane + pos] = x1;
+}
+
+__global__ void wb_cuda_rad_unpack_dual_f32(const float* __restrict__ c0, const float* __restrict__ c1, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.N) return;
+  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c);
+  const float a0 = c0[0ULL * plane + pos];
+  const float b0 = c1[0ULL * plane + pos];
+  { const size_t off = 0ULL * plane + pos; const float v = (a0) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + pos; const float v = (0.0f) + (b0); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_rad_pack0_dh_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x0);
+  dst[1ULL * plane + pos] = __float2half(0.897426134f * x2 + 0.441164747f * x3);
+  dst[2ULL * plane + pos] = __float2half(x1);
+  dst[3ULL * plane + pos] = __float2half(0.441164747f * x2 - 0.897426134f * x3);
+}
+
+__global__ void wb_cuda_rad_pack1_dh_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x4 = __half2float(src[4ULL * plane + pos]);
+  const float x5 = __half2float(src[5ULL * plane + pos]);
+  const float x6 = __half2float(src[6ULL * plane + pos]);
+  const float x7 = __half2float(src[7ULL * plane + pos]);
+  dst[0ULL * plane + pos] = __float2half(x4);
+  dst[1ULL * plane + pos] = __float2half(0.897426134f * x6 + 0.441164747f * x7);
+  dst[2ULL * plane + pos] = __float2half(x5);
+  dst[3ULL * plane + pos] = __float2half(0.441164747f * x6 - 0.897426134f * x7);
+}
+
+__global__ void wb_cuda_rad_pack0_dh_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  dst[0ULL * plane + pos] = x0;
+  dst[1ULL * plane + pos] = 0.897426134f * x2 + 0.441164747f * x3;
+  dst[2ULL * plane + pos] = x1;
+  dst[3ULL * plane + pos] = 0.441164747f * x2 - 0.897426134f * x3;
+}
+
+__global__ void wb_cuda_rad_pack1_dh_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + pos] = x4;
+  dst[1ULL * plane + pos] = 0.897426134f * x6 + 0.441164747f * x7;
+  dst[2ULL * plane + pos] = x5;
+  dst[3ULL * plane + pos] = 0.441164747f * x6 - 0.897426134f * x7;
+}
+
+__global__ void wb_cuda_rad_unpack_dh_f32(const float* __restrict__ c0, const float* __restrict__ c1, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.N) return;
+  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c);
+  const float a0 = c0[0ULL * plane + pos];
+  const float a1 = c0[1ULL * plane + pos];
+  const float a2 = c0[2ULL * plane + pos];
+  const float a3 = c0[3ULL * plane + pos];
+  const float b0 = c1[0ULL * plane + pos];
+  const float b1 = c1[1ULL * plane + pos];
+  const float b2 = c1[2ULL * plane + pos];
+  const float b3 = c1[3ULL * plane + pos];
+  { const size_t off = 0ULL * plane + pos; const float v = (a0) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + pos; const float v = (a2) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + pos; const float v = (0.897426134f * a1 + 0.441164747f * a3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + pos; const float v = (0.441164747f * a1 - 0.897426134f * a3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 4ULL * plane + pos; const float v = (0.0f) + (b0); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 5ULL * plane + pos; const float v = (0.0f) + (b2); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 6ULL * plane + pos; const float v = (0.0f) + (0.897426134f * b1 + 0.441164747f * b3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 7ULL * plane + pos; const float v = (0.0f) + (0.441164747f * b1 - 0.897426134f * b3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_rad_pack0_pga3d_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  const float x4 = __half2float(src[4ULL * plane + pos]);
+  const float x5 = __half2float(src[5ULL * plane + pos]);
+  const float x6 = __half2float(src[6ULL * plane + pos]);
+  const float x7 = __half2float(src[7ULL * plane + pos]);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x0 - 0.707106781f * x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.699369067f * x2 + 0.699369067f * x3 - 0.104321178f * x4 + 0.104321178f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.699369067f * x2 - 0.699369067f * x3 - 0.104321178f * x4 - 0.104321178f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x0 + 0.707106781f * x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.707106781f * x6 + 0.707106781f * x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.104321178f * x2 - 0.104321178f * x3 - 0.699369067f * x4 + 0.699369067f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.104321178f * x2 - 0.104321178f * x3 + 0.699369067f * x4 + 0.699369067f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x6 + 0.707106781f * x7);
+}
+
+__global__ void wb_cuda_rad_pack1_pga3d_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x8 = __half2float(src[8ULL * plane + pos]);
+  const float x9 = __half2float(src[9ULL * plane + pos]);
+  const float x10 = __half2float(src[10ULL * plane + pos]);
+  const float x11 = __half2float(src[11ULL * plane + pos]);
+  const float x12 = __half2float(src[12ULL * plane + pos]);
+  const float x13 = __half2float(src[13ULL * plane + pos]);
+  const float x14 = __half2float(src[14ULL * plane + pos]);
+  const float x15 = __half2float(src[15ULL * plane + pos]);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x8 + 0.707106781f * x9);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.699369067f * x10 + 0.699369067f * x11 + 0.104321178f * x12 + 0.104321178f * x13);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.699369067f * x10 - 0.699369067f * x11 + 0.104321178f * x12 - 0.104321178f * x13);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x8 - 0.707106781f * x9);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.707106781f * x14 - 0.707106781f * x15);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.104321178f * x10 - 0.104321178f * x11 + 0.699369067f * x12 + 0.699369067f * x13);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.104321178f * x10 - 0.104321178f * x11 - 0.699369067f * x12 + 0.699369067f * x13);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x14 - 0.707106781f * x15);
+}
+
+__global__ void wb_cuda_rad_pack0_pga3d_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x0 - 0.707106781f * x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.699369067f * x2 + 0.699369067f * x3 - 0.104321178f * x4 + 0.104321178f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.699369067f * x2 - 0.699369067f * x3 - 0.104321178f * x4 - 0.104321178f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x0 + 0.707106781f * x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.707106781f * x6 + 0.707106781f * x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.104321178f * x2 - 0.104321178f * x3 - 0.699369067f * x4 + 0.699369067f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.104321178f * x2 - 0.104321178f * x3 + 0.699369067f * x4 + 0.699369067f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x6 + 0.707106781f * x7;
+}
+
+__global__ void wb_cuda_rad_pack1_pga3d_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x8 = src[8ULL * plane + pos];
+  const float x9 = src[9ULL * plane + pos];
+  const float x10 = src[10ULL * plane + pos];
+  const float x11 = src[11ULL * plane + pos];
+  const float x12 = src[12ULL * plane + pos];
+  const float x13 = src[13ULL * plane + pos];
+  const float x14 = src[14ULL * plane + pos];
+  const float x15 = src[15ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x8 + 0.707106781f * x9;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.699369067f * x10 + 0.699369067f * x11 + 0.104321178f * x12 + 0.104321178f * x13;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.699369067f * x10 - 0.699369067f * x11 + 0.104321178f * x12 - 0.104321178f * x13;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x8 - 0.707106781f * x9;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.707106781f * x14 - 0.707106781f * x15;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.104321178f * x10 - 0.104321178f * x11 + 0.699369067f * x12 + 0.699369067f * x13;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.104321178f * x10 - 0.104321178f * x11 - 0.699369067f * x12 + 0.699369067f * x13;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x14 - 0.707106781f * x15;
+}
+
+__global__ void wb_cuda_rad_packT_pga3d_f16(const __half* __restrict__ src, __half* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = __half2float(src[0ULL * plane + pos]);
+  const float x1 = __half2float(src[1ULL * plane + pos]);
+  const float x2 = __half2float(src[2ULL * plane + pos]);
+  const float x3 = __half2float(src[3ULL * plane + pos]);
+  const float x4 = __half2float(src[4ULL * plane + pos]);
+  const float x5 = __half2float(src[5ULL * plane + pos]);
+  const float x6 = __half2float(src[6ULL * plane + pos]);
+  const float x7 = __half2float(src[7ULL * plane + pos]);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.707106781f * x0 + 0.707106781f * x1);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.699369067f * x2 + 0.699369067f * x3 + 0.104321178f * x4 + 0.104321178f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.699369067f * x2 - 0.699369067f * x3 + 0.104321178f * x4 - 0.104321178f * x5);
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x0 - 0.707106781f * x1);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(-0.707106781f * x6 - 0.707106781f * x7);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(-0.104321178f * x2 - 0.104321178f * x3 + 0.699369067f * x4 + 0.699369067f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = __float2half(0.104321178f * x2 - 0.104321178f * x3 - 0.699369067f * x4 + 0.699369067f * x5);
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = __float2half(0.707106781f * x6 - 0.707106781f * x7);
+}
+
+__global__ void wb_cuda_rad_packT_pga3d_f32(const float* __restrict__ src, float* __restrict__ dst, uint32_t R, uint32_t C) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= R || c >= C) return;
+  const size_t plane = size_t(R) * size_t(C);
+  const size_t pos = size_t(r) * size_t(C) + size_t(c);
+  const float x0 = src[0ULL * plane + pos];
+  const float x1 = src[1ULL * plane + pos];
+  const float x2 = src[2ULL * plane + pos];
+  const float x3 = src[3ULL * plane + pos];
+  const float x4 = src[4ULL * plane + pos];
+  const float x5 = src[5ULL * plane + pos];
+  const float x6 = src[6ULL * plane + pos];
+  const float x7 = src[7ULL * plane + pos];
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.707106781f * x0 + 0.707106781f * x1;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.699369067f * x2 + 0.699369067f * x3 + 0.104321178f * x4 + 0.104321178f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.699369067f * x2 - 0.699369067f * x3 + 0.104321178f * x4 - 0.104321178f * x5;
+  dst[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x0 - 0.707106781f * x1;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = -0.707106781f * x6 - 0.707106781f * x7;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = -0.104321178f * x2 - 0.104321178f * x3 + 0.699369067f * x4 + 0.699369067f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 0ULL)] = 0.104321178f * x2 - 0.104321178f * x3 - 0.699369067f * x4 + 0.699369067f * x5;
+  dst[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(C) * 2ULL) + (size_t(c) * 2ULL + 1ULL)] = 0.707106781f * x6 - 0.707106781f * x7;
+}
+
+__global__ void wb_cuda_rad_unpack_dA_pga3d_f32(const float* __restrict__ c0, const float* __restrict__ c1, const float* __restrict__ ct, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.N) return;
+  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c);
+  const float a0 = c0[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a1 = c0[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a2 = c0[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a3 = c0[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a4 = c0[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a5 = c0[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a6 = c0[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a7 = c0[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b0 = c1[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b1 = c1[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b2 = c1[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b3 = c1[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b4 = c1[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b5 = c1[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b6 = c1[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b7 = c1[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float t0 = ct[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float t1 = ct[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float t2 = ct[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float t3 = ct[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float t4 = ct[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float t5 = ct[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float t6 = ct[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float t7 = ct[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  { const size_t off = 0ULL * plane + pos; const float v = (a0 + a3) + (0.0f) + (t0 + t3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + pos; const float v = (-a0 + a3) + (0.0f) + (t0 - t3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + pos; const float v = (-0.98905722f * a1 - 0.98905722f * a2 + 0.147532425f * a5 - 0.147532425f * a6) + (0.0f) + (0.98905722f * t1 + 0.98905722f * t2 - 0.147532425f * t5 + 0.147532425f * t6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + pos; const float v = (0.98905722f * a1 - 0.98905722f * a2 - 0.147532425f * a5 - 0.147532425f * a6) + (0.0f) + (0.98905722f * t1 - 0.98905722f * t2 - 0.147532425f * t5 - 0.147532425f * t6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 4ULL * plane + pos; const float v = (-0.147532425f * a1 - 0.147532425f * a2 - 0.98905722f * a5 + 0.98905722f * a6) + (0.0f) + (0.147532425f * t1 + 0.147532425f * t2 + 0.98905722f * t5 - 0.98905722f * t6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 5ULL * plane + pos; const float v = (0.147532425f * a1 - 0.147532425f * a2 + 0.98905722f * a5 + 0.98905722f * a6) + (0.0f) + (0.147532425f * t1 - 0.147532425f * t2 + 0.98905722f * t5 + 0.98905722f * t6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 6ULL * plane + pos; const float v = (-a4 + a7) + (0.0f) + (-t4 + t7); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 7ULL * plane + pos; const float v = (a4 + a7) + (0.0f) + (-t4 - t7); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 8ULL * plane + pos; const float v = (0.0f) + (b0 + b3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 9ULL * plane + pos; const float v = (0.0f) + (b0 - b3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 10ULL * plane + pos; const float v = (0.0f) + (0.98905722f * b1 + 0.98905722f * b2 - 0.147532425f * b5 + 0.147532425f * b6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 11ULL * plane + pos; const float v = (0.0f) + (0.98905722f * b1 - 0.98905722f * b2 - 0.147532425f * b5 - 0.147532425f * b6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 12ULL * plane + pos; const float v = (0.0f) + (0.147532425f * b1 + 0.147532425f * b2 + 0.98905722f * b5 - 0.98905722f * b6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 13ULL * plane + pos; const float v = (0.0f) + (0.147532425f * b1 - 0.147532425f * b2 + 0.98905722f * b5 + 0.98905722f * b6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 14ULL * plane + pos; const float v = (0.0f) + (-b4 + b7) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 15ULL * plane + pos; const float v = (0.0f) + (-b4 - b7) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
+__global__ void wb_cuda_rad_unpack_pga3d_f32(const float* __restrict__ c0, const float* __restrict__ c1, float* __restrict__ dst, WbGemmParams p) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= p.M || c >= p.N) return;
+  const size_t plane = size_t(p.M) * size_t(p.N), pos = size_t(r) * size_t(p.N) + size_t(c);
+  const float a0 = c0[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a1 = c0[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a2 = c0[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a3 = c0[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a4 = c0[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a5 = c0[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float a6 = c0[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float a7 = c0[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b0 = c1[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b1 = c1[0ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b2 = c1[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b3 = c1[0ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b4 = c1[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b5 = c1[4ULL * plane + (size_t(r) * 2ULL + 0ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  const float b6 = c1[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 0ULL)];
+  const float b7 = c1[4ULL * plane + (size_t(r) * 2ULL + 1ULL) * (size_t(p.N) * 2ULL) + (size_t(c) * 2ULL + 1ULL)];
+  { const size_t off = 0ULL * plane + pos; const float v = (a0 + a3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 1ULL * plane + pos; const float v = (-a0 + a3) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 2ULL * plane + pos; const float v = (-0.98905722f * a1 - 0.98905722f * a2 + 0.147532425f * a5 - 0.147532425f * a6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 3ULL * plane + pos; const float v = (0.98905722f * a1 - 0.98905722f * a2 - 0.147532425f * a5 - 0.147532425f * a6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 4ULL * plane + pos; const float v = (-0.147532425f * a1 - 0.147532425f * a2 - 0.98905722f * a5 + 0.98905722f * a6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 5ULL * plane + pos; const float v = (0.147532425f * a1 - 0.147532425f * a2 + 0.98905722f * a5 + 0.98905722f * a6) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 6ULL * plane + pos; const float v = (-a4 + a7) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 7ULL * plane + pos; const float v = (a4 + a7) + (0.0f); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 8ULL * plane + pos; const float v = (0.0f) + (b0 + b3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 9ULL * plane + pos; const float v = (0.0f) + (b0 - b3); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 10ULL * plane + pos; const float v = (0.0f) + (0.98905722f * b1 + 0.98905722f * b2 - 0.147532425f * b5 + 0.147532425f * b6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 11ULL * plane + pos; const float v = (0.0f) + (0.98905722f * b1 - 0.98905722f * b2 - 0.147532425f * b5 - 0.147532425f * b6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 12ULL * plane + pos; const float v = (0.0f) + (0.147532425f * b1 + 0.147532425f * b2 + 0.98905722f * b5 - 0.98905722f * b6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 13ULL * plane + pos; const float v = (0.0f) + (0.147532425f * b1 - 0.147532425f * b2 + 0.98905722f * b5 + 0.98905722f * b6); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 14ULL * plane + pos; const float v = (0.0f) + (-b4 + b7); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+  { const size_t off = 15ULL * plane + pos; const float v = (0.0f) + (-b4 - b7); dst[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * dst[off]); }
+}
+
