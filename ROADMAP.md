@@ -80,8 +80,28 @@
 - **Falsification Gate (`Exp 007`):** `8/8` parity gates PASS (`0` failures), Higham `S^11 x PolarH` `4.12e-04 < 1e-3`, and `1.48× ≥ 1.35×` `QuatH_D2496` `F+B` speedup (`PASS`).
 
 ### Phase 5B — Portable NVIDIA CUDA / PTX Backend (`sm_70`–`sm_120`) (`[PROVEN]` Codegen & Host-Mock / `[HYPOTHESIS]` NVIDIA Silicon — `Exp 009`)
-- `[PROVEN]` (`Exp 009`, `src/cuda_codegen.hpp`, `wb_compile --cuda`, `tests/test_phase5b_cuda_codegen.cpp`) Zero-dependency `wedderburn_cuda.cuh` emitter (exact `32×32` FP32 tiled + `64×64` `nvcuda::wmma` Tensor Core FP16→FP32 kernels across `C`, `H` `STABLE`/`8M-RM`, `Cl(3,0)`, `R[D4]`, `Cl(3,0) ↷ C^2` spinor, `C4-POLAR`, and Stage 1B radical algebras) verified `-Wall -Wextra -Werror` clean and `7/7 PASS` via C++20 `std::barrier` + WMMA software execution on unaligned `(37×35×19)`.
-- `[HYPOTHESIS]` Real NVIDIA silicon verification & `cuBLAS` dense comparison via `make test-cuda` (`tests/test_cuda_parity.cu`) — ready to run on Google Colab / GCP via [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md).
+- `[PROVEN]` (`Exp 009`, `src/cuda_codegen.hpp`, `wb_compile --cuda`, `exports/cirnomars_v0.5_cuda/`) Zero-dependency `wedderburn_cuda.cuh` emitter (exact `32×32` FP32 tiled + **2-stage double-buffered `64×64` `nvcuda::wmma` FP16→FP32**) + optional **`wedderburn_cuda_cublas.cuh`** strided-batched plug-in & zero-sync On-GPU `C4-POLAR` `PolarNS5` (`17/17 PASS` via C++20 `-Werror` + real `std::barrier` WMMA & Column-Major cuBLAS host mock).
+- `[HYPOTHESIS]` Real NVIDIA silicon verification & `cuBLAS` dense comparison via `./tools/run_cuda_bench.sh` (`tests/test_cuda_parity.cu`) — ready to run on Google Colab / GCP via [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md).
 
 ### Phase 5C — General Structure-Constant CLI & Radical/PGA Packaging (`[PROVEN]` — `Exp 008`)
 - `[PROVEN]` (`Exp 008`, `src/spec_parser.hpp`, `src/wb_compile.cpp`, `examples/*.wb`) Zero-dependency `.wb` spec parser (`T i j k val`, `clifford p q r`, `cyclic n`), auto-classifying `wb_compile` driver (`--with-radical`, `--spec`), fail-closed rejection (`examples/bad_rx3.wb`), persistent radical weight packs, and fused `Radical + 8M` pack kernels — `11/11` Metal 4 GPU parity PASS (`SplitComplex`, `Cl(2,0)`, `R[C_3]`, `2D PGA Cl(2,0,1)` at **`60.62 Eff TF/s`**, `DH(SE3)` `Persist-V Bat8M` at **`43.65 Eff TF/s`**, `3D PGA Cl(3,0,1)`).
+
+---
+
+## Phase 6 — Deep Verification Hardening & Next-Tier Multi-Backend Optimization
+
+### Phase 6A — Adversarial Edge-Tile Torture Suite & Sanitizer Hardening (`[PROVEN]` — `Exp 010`)
+- **Goal:** Prove the compiler IR, Maehara–Murota / Bremner decompositions, Apple Metal 4 shaders, and double-buffered CUDA WMMA / `cuBLAS` plug-in have **zero** memory errors, undefined behavior, barrier divergence, `0 * NaN` leaks, or boundary-shape failures before deploying on cloud NVIDIA hardware or further optimizing kernels.
+- **Deliverables:**
+  1. `[PROVEN]` (`Exp 010`, `src/maehara_murota.hpp`, `tests/test_torture_suite.cpp`) **Compiler & Algebra Stress Suite (`50/50 PASS`):** Indefinite Clifford (`Cl(1,1)`, `Cl(2,1)`, `Cl(0,3)`), `R[C_5]`, non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C` — **caught & fixed `scale_alpha` generalization to $\sqrt{\|\Phi_\lambda\|_F^2 / p_\lambda}$!**), `21` multi-seed $O(d)$ scrambles, fail-closed Octonions $\mathbb{O}$ / `R[x]/(x^3)` / `R[x]/(x^4)` / Zero / bad `.wb` rejection, plus degenerate `PolarNS5` (`W=0`, `1e-12` underflow, rank-1, `cond=1e4`, spectral orthogonality).
+  2. `[PROVEN]` (`Exp 010`, `tests/test_torture_suite.cpp`, `tests/test_torture_metal.mm`) **Boundary-Shape & NaN-Poison Audit (CUDA Host-Mock & Apple Metal 4 `13/13 PASS`):** `1×1×1`, `1×65×17`, `65×1×15`, `64×64×16`, `63×65×32`, `33×31×33` across `NN/NT/TN`, `NaN`/`±Inf`-poisoned `beta=0`, non-trivial `(alpha, beta)`, zero CTA `__syncthreads()` divergence, and adversarial yield-fuzzing on 4-K-tile double-buffered WMMA (`err=2.17e-07`).
+  3. `[PROVEN]` (`Exp 010`, `make test-sanitizers`) **Strict Sanitizer & Memory-Hardening Gate (`4/4 PASS`):** `-fsanitize=undefined,bounds -fno-sanitize-recover=all -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG` + `MallocGuardEdges=1 MallocScribble=1` across `wb_compile`, `test_phase0`, `test_torture_suite`, and `test_phase5b_cuda_codegen` (`0` errors; Linux CI `ASan`/`TSan` remains `[HYPOTHESIS]` due to macOS `27.3` CLT `17.0.0` dyld incompatibility).
+- **Falsification Gate (`Exp 010`):** `50/50` CPU/CUDA torture + `13/13` Metal 4 torture + `4/4` sanitizer suites PASS (`0` failures); real `scale_alpha` bug fixed and regression-locked (`PASS`).
+
+### Phase 6B — Next-Tier Performance Optimizations (`[NEXT]` — ready to start!)
+- **Goal:** Push both Apple Metal 4 and NVIDIA CUDA kernels closer to hardware memory/compute rooflines and unlock ARM64 NEON `INT8` edge decode (`M=1`).
+- **Planned Deliverables:**
+  1. `[HYPOTHESIS]` **Gauss `3M` for `Spinor (Cl(3,0) ↷ C^2)` & `Cl(3,0)` (`M_2(C)`):** Fused `Spinor RM → 3M` + persistent `3M` `Phi`-weights (`25%` fewer FLOPs: `1.33×` on `Spinor`, `2.67×` total cut on `Cl(3,0)`), backed by an explicit Higham `S^11 × PolarNS5(Cl(3,0))` safety audit on both Metal 4 and NVIDIA `cuBLAS` (`batch=3`).
+  2. `[HYPOTHESIS]` **Vectorized `128-bit` (`float4`/`uint4`) Epilogues, Bridges & CUDA WMMA Tile Loads:** `float4` coalesced stores in Metal 4 `emit_m4_minmul_fused_kernel` & `Spinor` bridges (`4×` fewer transactions); `uint4` (`128-bit`, 8 halves/LDG) interior-tile loads in CUDA WMMA (`8×` fewer LDGs) + `float4`/`half4` CUDA bridges.
+  3. `[HYPOTHESIS]` **ARM64 NEON `INT8` (`vdotq_s32` / `SDOT`) `M=1` Edge-Inference Algebraic GEMV (`wedderburn_cpu.h`):** Quantized `W8A32`/`W8A8` single-token decode kernels & L1/L2 cache latency benchmarks for `H`, `Cl(3,0)`, `Spinor`, and `R[D4]`.
+  4. `[HYPOTHESIS]` **Compile-Time Algebraic Butterfly CSE:** Pair-factoring common subexpression elimination on pack/unpack linear combinations (`~2×` fewer ALU ops for `R[D4]` and `Cl(3,0,1)`).

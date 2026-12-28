@@ -2,15 +2,16 @@
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
 > **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.5`** superset)
-> **Last Updated:** `2026-12-27 22:45 CET`
+> **Last Updated:** `2026-12-28 07:15 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 5B Production CUDA Bundle Complete on `main` — Waiting on Cloud NVIDIA Hardware (`Exp 009`)!**
-  - Zero-dependency 2-stage double-buffered `nvcuda::wmma` CUDA backend (`wedderburn_cuda.cuh`) + optional `cuBLAS` strided-batched plug-in & zero-sync On-GPU `C4-POLAR` `PolarNS5` (`wedderburn_cuda_cublas.cuh`) + locked export **`exports/cirnomars_v0.5_cuda/`** + one-command cloud runner **`./tools/run_cuda_bench.sh`** (`17/17 PASS` under C++20 `-Werror` + real `std::barrier` WMMA & Column-Major cuBLAS host mock; real NVIDIA silicon timing stays `[HYPOTHESIS]` until executed via [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md)).
-  - Phase 5C general `.wb` parser ([spec_parser.hpp](./src/spec_parser.hpp)) + auto-classifying `wb_compile` CLI (`--with-radical`, `--spec <file.wb>`, `--cuda`) merged on `main` (`60.62 Eff TF/s` on `2D PGA`, `45.71 Eff TF/s` on `DH(SE3)`, `68.83 Eff TF/s` on `3D PGA`).
+- **Active Phase:** **Phase 6A Adversarial Torture & Sanitizer Hardening `[PROVEN]` (`Exp 010`) — Ready for Phase 6B Optimization!**
+  - `50/50` CPU/Compiler/CUDA-mock torture gates (`tests/test_torture_suite.cpp`) + `13/13` real Apple M5 Pro Metal 4 torture gates (`tests/test_torture_metal.mm` on live `exports/cirnomars_v0.5/`) + `4/4` strict `UBSan + BoundsSan + libc++ Debug Hardening + MallocGuardEdges/MallocScribble` suites (`make test-sanitizers`) PASS (`0` warnings, `0` failures).
+  - Caught & fixed a real `scale_alpha` generalization bug in `src/maehara_murota.hpp` ($\alpha_\lambda = \sqrt{\|\Phi_\lambda\|_F^2 / p_\lambda}$), making non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`) exact to `5.4e-16` and improving `Cl(3,0)`/`R[D4]` orthogonality `2×–3×`.
+  - Phase 5B production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) is pre-verified on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
 - **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main`):**
   - **`exports/cirnomars_v0.5_cuda/`** *(Portable NVIDIA CUDA + optional `cuBLAS` plug-in + On-GPU CUDA `C4-POLAR` `PolarNS5` + full `v0.5` Metal 4 + radical algebras — [MANIFEST.md](./exports/cirnomars_v0.5_cuda/MANIFEST.md))*
   - **`exports/cirnomars_v0.5/`** *(Adopted by `CirnoMars`! 100% backward-compatible superset of `v0.4` adding vectorized `RM ↔ 8M/3M` bridges, persistent `V_hat` weights, and zero-`Q_hat` fused Direct-RM `QuatH` — **`1.33×–1.48×` faster `QuatH_D2496` `F+B`**, beating `Dense_D2496` outright with `4×` fewer weights!)*:
@@ -43,6 +44,7 @@
 | **`Phase 5A`** | `v0.5` Fused `RM ↔ Howell–Lafon 8M` & Zero-`Q_hat` `QuatH` (`Hyb8M`) | **`[PROVEN]`** | [Exp 007](./research/experiments/007-phase5a-v05-fused-8m-quath.md): `8/8` parity PASS, Higham $S^{11} \times \mathrm{Polar}(\mathbb{H})$ `4.12e-04`, **`1.48×` faster `QuatH_D2496` `F+B`** (`327.3` vs `483.9 ms`, beats `Dense_D2496`!) |
 | **`Phase 5C`** | General `.wb` CLI + Auto-Classifying Semisimple/Radical + Fused `8M` `DH` | **`[PROVEN]`** | [Exp 008](./research/experiments/008-phase5c-general-cli-radical.md): `11/11` GPU parity PASS (`SplitComplex`, `Cl(2,0)`, `R[C_3]`, `2D PGA`, `DH`, `3D PGA`), fail-closed `bad_rx3.wb`, **`60.62 Eff TF/s`** `2D PGA` & **`45.71 Eff TF/s`** `DH(SE3)` |
 | **`Phase 5B`** | Portable NVIDIA CUDA / Double-Buffered WMMA + `cuBLAS` Plug-In + `C4-POLAR` (`--cuda`) | **`[PROVEN]` (IR/Mock) / `[HYPOTHESIS]` (NVIDIA)** | [Exp 009](./research/experiments/009-phase5b-cuda-codegen.md): `wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` pass `-Werror` + `std::barrier` WMMA & Column-Major cuBLAS host mock (**`17/17 PASS`**), exported at [v0.5_cuda](./exports/cirnomars_v0.5_cuda/MANIFEST.md); run `./tools/run_cuda_bench.sh` via [CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md) |
+| **`Phase 6A`** | Adversarial Torture Suite (`NaN`, Edge Tiles, Exotic Algebras, Degenerate `PolarNS5`) & Sanitizers | **`[PROVEN]`** | [Exp 010](./research/experiments/010-phase6a-torture-sanitizers.md): `50/50` CPU/CUDA-mock + `13/13` Metal 4 + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` PASS (`0` failures); caught & fixed universal `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`) |
 
 ---
 

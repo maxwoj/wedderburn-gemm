@@ -727,8 +727,6 @@ inline WedderburnDecomposition decompose_wedderburn_orthogonal(const AlgebraSpec
     blk.q_offset = q_col;
     blk.f_offset = f_row;
     blk.param_dim = blk.delta * blk.mat_n * blk.mat_n;
-    blk.scale_alpha = std::sqrt(static_cast<double>(d) /
-                                static_cast<double>(blk.multiplicity * blk.delta));
 
     // Apply P to ALL aligned copies so they remain identical AND in canonical M_n(D) form
     for (auto& U_copy : g.Us) {
@@ -743,6 +741,22 @@ inline WedderburnDecomposition decompose_wedderburn_orthogonal(const AlgebraSpec
     for (int i = 0; i < d; ++i) {
       blk.L_hat[i] = matmul(matmul_tn(U0, Ls[i]), U0);
     }
+
+    // Compute exact O(d)-invariant block scale alpha_lambda = sqrt(||Phi_lambda||_F^2 / param_dim).
+    // Equals sqrt(d / (multiplicity * delta)) for trace-isometric algebras (C, H, Cl(p,q), R[G])
+    // AND stays exact (F^T F = I, kappa_2 = 1) for non-uniform direct sums like R + C + H!
+    double phi_sq = 0.0;
+    const int n = blk.mat_n;
+    for (int i = 0; i < d; ++i) {
+      const Mat& M = blk.L_hat[i];
+      for (int c = 0; c < blk.delta; ++c)
+        for (int p = 0; p < n; ++p)
+          for (int q = 0; q < n; ++q) {
+            double val = M(c * n + p, q);
+            phi_sq += val * val;
+          }
+    }
+    blk.scale_alpha = std::sqrt(phi_sq / static_cast<double>(blk.param_dim));
 
     f_row += blk.param_dim;
     dec.blocks.push_back(std::move(blk));
