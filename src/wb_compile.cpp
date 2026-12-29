@@ -14,7 +14,9 @@
 #include "bilinear_plan.hpp"
 #include "codegen.hpp"
 #include "cuda_codegen.hpp"
+#include "fused1d_codegen.hpp"
 #include "maehara_murota.hpp"
+#include "octonion_plan.hpp"
 #include "radical_decomp.hpp"
 #include "spec_parser.hpp"
 
@@ -39,12 +41,13 @@ static void write_text(const fs::path& p, const std::string& content) {
 
 static void print_usage(const char* prog) {
   std::printf(
-      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--cuda] [--spec <file.wb> ...]\n"
+      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--cuda] [--phase7] [--spec <file.wb> ...]\n"
       "Options:\n"
       "  --mvp            Built-in division leaves only (C, H)\n"
       "  --all            All 4 built-in semisimple algebras (C, H, Cl(3,0), R[D4]) [default if no --spec]\n"
       "  --with-radical   Also compile built-in radical algebras (Dual, DH(SE3), 3D PGA Cl(3,0,1))\n"
       "  --cuda           Also emit portable zero-dependency NVIDIA CUDA header (wedderburn_cuda.cuh)\n"
+      "  --phase7         Also include Spacetime Cl(3,1) + emit wedderburn_fused1d.metal, wedderburn_octonion.h, wedderburn_mps.h\n"
       "  --spec <file>    Parse & auto-classify a custom .wb algebra spec (repeatable)\n"
       "  --help           Show this message\n",
       prog);
@@ -56,6 +59,7 @@ int main(int argc, char** argv) {
   bool explicit_all = false;
   bool with_radical = false;
   bool with_cuda = false;
+  bool with_phase7 = false;
   std::vector<std::string> spec_files;
 
   for (int i = 1; i < argc; ++i) {
@@ -65,6 +69,7 @@ int main(int argc, char** argv) {
     else if (a == "--all") explicit_all = true;
     else if (a == "--with-radical") with_radical = true;
     else if (a == "--cuda") with_cuda = true;
+    else if (a == "--phase7") with_phase7 = true;
     else if (a == "--spec") {
       if (i + 1 >= argc) { std::fprintf(stderr, "Missing file after --spec\n"); return 1; }
       spec_files.push_back(argv[++i]);
@@ -88,6 +93,7 @@ int main(int argc, char** argv) {
     if (!mvp_only) {
       inputs.emplace_back("cl30", wb::make_cl30());
       inputs.emplace_back("d4", wb::make_dihedral_d4());
+      if (with_phase7) inputs.emplace_back("cl31", wb::make_spacetime_cl31());
     }
   } else {
     // Always include C & H leaf kernels when compiling custom specs so M_n(C)/M_n(H) blocks have leaf ops
@@ -188,8 +194,32 @@ int main(int argc, char** argv) {
     write_text(fs::path(out_dir) / "wedderburn_cuda.cuh", wb::cuda_codegen::emit_wedderburn_cuda_cuh(targets, rtargets));
     write_text(fs::path(out_dir) / "wedderburn_cuda_cublas.cuh", wb::cuda_codegen::emit_wedderburn_cuda_cublas_cuh());
   }
+  if (with_phase7) {
+    const wb::WedderburnDecomposition *dec_cl31 = nullptr, *dec_cl30 = nullptr, *dec_d4 = nullptr;
+    for (const auto& t : targets) {
+      if (t.slug == "cl31") dec_cl31 = &t.dec;
+      else if (t.slug == "cl30") dec_cl30 = &t.dec;
+      else if (t.slug == "d4") dec_d4 = &t.dec;
+    }
+    if (!dec_cl31 || !dec_cl30 || !dec_d4) {
+      std::fprintf(stderr, "[wb_compile] --phase7 requires --all (cl30, d4, cl31)\n");
+      return 1;
+    }
+    auto oct_na = wb::compile_cayley_dickson_octonion(wb::make_octonion(), wb::LoweringMode::MIN_MUL);
+    std::printf("[wb_compile] %-12s -> %-24s | is_assoc=0 | R=%2d/64 (-50.0%%) | tensor=%.2e (cayley-dickson)\n",
+                "O", "H (+) l*H (non-assoc)", oct_na.plan.rank, oct_na.plan.tensor_max_err);
+    write_text(fs::path(out_dir) / "wedderburn_fused1d.metal",
+               wb::fused1d::emit_phase7_fused1d_metal_source(*dec_cl31, *dec_cl30, *dec_d4, oct_na.plan));
+    write_text(fs::path(out_dir) / "wedderburn_octonion.h",
+               wb::fused1d::emit_standalone_octonion_h(oct_na));
+    write_text(fs::path(out_dir) / "wedderburn_mps.h",
+               wb::fused1d::emit_standalone_mps_h());
+  }
 
-  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s) -> %s/\n",
-              targets.size(), rtargets.size(), with_cuda ? " + CUDA" : "", out_dir.c_str());
+  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s%s) -> %s/\n",
+              targets.size(), rtargets.size(),
+              with_cuda ? " + CUDA" : "",
+              with_phase7 ? " + Phase7(Fused1D/Oct/MPS)" : "",
+              out_dir.c_str());
   return 0;
 }

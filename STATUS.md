@@ -14,12 +14,16 @@
   - **Phase 6A (`Exp 010`):** `50/50` CPU/CUDA-mock + `13/13` Metal 4 torture gates + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` suites PASS (`0` warnings, `0` failures); fixed universal $O(d)$-invariant `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`).
   - **Phase 5B (`Exp 009`):** Production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) verified `18/18 PASS` on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
 - **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main`):**
-  - **`exports/cirnomars_v0.6/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.5` & `v0.5_cuda`, adding Gauss `3M` Spinor `Hyb3M`, `float4` Metal 4 epilogues, ARM64 NEON `W8A8` `SDOT` `M=1` edge decode, Butterfly CSE, universal `scale_alpha`, Stage 1B radicals, and `128-bit` `LDG.E.128` CUDA WMMA + `cuBLAS` plug-in — [MANIFEST.md](./exports/cirnomars_v0.6/MANIFEST.md)):*
-    - `wedderburn_abi.h` — SHA-256 `d50c18e2eb75e26bed45959ed0fc40d1017a7f6b8cf9e567d313a021a029f63d`
-    - `wedderburn_cpu.h` — SHA-256 `3c9de8e9565b4306c005d0002be597212c0f4b349a6772a5ee91f69b429351cf`
-    - `wedderburn_kernels.metal` — SHA-256 `34f5fe0210b6771ad637908adb250ed5c3934b2081e302a0ada912b60b290fac`
-    - `wedderburn_cuda.cuh` — SHA-256 `eed67af22d644c6d169d0971771f09d15b627f936a6a3e18f0abe7877c906b17`
+  - **`exports/cirnomars_v0.7/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.6`, adding `WB_ALGEBRAS[4]` Spacetime `Cl(3,1) ≅ M_4(R)`, standalone 1-dispatch tile-fused `wedderburn_fused1d.metal` [`0 B` scratch], Stage 1C Non-Associative Octonions `wedderburn_octonion.h` [`R=32/64`], and optional Apple `MPS-Factored` `wedderburn_mps.h` — [MANIFEST.md](./exports/cirnomars_v0.7/MANIFEST.md)):*
+    - `wedderburn_abi.h` — SHA-256 `71eb73e54f98165670050cf6e7f15e03d1d96118b9c46bb63706d8e525c88b02`
+    - `wedderburn_cpu.h` — SHA-256 `32e62c0a588d88555385297b3b1ead90ca702d327d6c56f2e408b0f5b9e1891d`
+    - `wedderburn_kernels.metal` — SHA-256 `f351b06e05b409b202e25a62fa1520bb2239ed96443e4ec9789408d418005ad3`
+    - `wedderburn_fused1d.metal` — SHA-256 `53f802b295d727697ca02acc539c2183f0122603162e69a96fe8b45e4f434d0e`
+    - `wedderburn_octonion.h` — SHA-256 `1a62c9d03cc3a8cba095bc57b1bd5417c4e6e0ea8a65465ba9b7f948fae813b0`
+    - `wedderburn_mps.h` — SHA-256 `977e2b1b6c8340d8fea093217734138552287f0bff2eecad1e98710fa3ef00c1`
+    - `wedderburn_cuda.cuh` — SHA-256 `1774dccdb1eaddffe90c3b3e39ed4256c840bd1a7c566ec4025febfd1c8c7dfe`
     - `wedderburn_cuda_cublas.cuh` — SHA-256 `40eaff8ca99b6c440eb37f93da04cbba1ebf3ebc9aad0cc143629a04a2491ce9`
+  - **`exports/cirnomars_v0.6/`** *(locked Phase 6B unified bundle — [MANIFEST.md](./exports/cirnomars_v0.6/MANIFEST.md))*
   - **`exports/cirnomars_v0.5_cuda/`** *(locked Phase 5B CUDA bundle — [MANIFEST.md](./exports/cirnomars_v0.5_cuda/MANIFEST.md))*
   - **`exports/cirnomars_v0.5/`** *(locked, adopted by `CirnoMars` — [MANIFEST.md](./exports/cirnomars_v0.5/MANIFEST.md))*
   - **`exports/cirnomars_v0.1/`–`v0.4/`** *(locked, untouched)*
