@@ -2,13 +2,14 @@
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
 > **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.5`** superset)
-> **Last Updated:** `2026-12-28 07:55 CET`
+> **Last Updated:** `2026-12-29 22:55 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 6A & 6B Complete on `main` (`Exp 010` & `Exp 011`) — Ready for `v0.6` Consumer Export or Cloud NVIDIA Validation!**
+- **Active Phase:** **Phase 7 Complete on `main` (`Exp 012`) — 1-Dispatch Tile-Fused Kernels, Non-Associative Octonions (`R=32/64`), Spacetime `Cl(3,1)`, & Optional `wedderburn_mps.h` Plug-In!**
+  - **Phase 7 (`Exp 012`):** Stage 1C Cayley–Dickson **Octonions $\mathbb{O}$ (`R=32/64`, `-50%`, exact `tensor_err=0`, fail-closed `C4-POLAR`)** + **Spacetime $\mathrm{Cl}(3,1) \cong M_4(\mathbb{R})$ (`49.3 Eff TF/s` FP16, `16×` wt cut)** + **24 single-dispatch tile-fused Metal kernels (`0 B` scratch, `1` dispatch)** + optional **`src/wedderburn_mps.h`** (`51.0 TF/s` `R[D4]`, `49.3 TF/s` `Cl(3,1)`, `19.3 TF/s` `O`). On real 30-epoch `Cl(3,1)` Adam training (`D=256`), **`M4 Packed` runs in `0.507 s` FP16 (`4.15×` vs `MPS Bilin-64`) / `0.955 s` FP32 (`3.14×`)** and **`1D Tile-Fused` eliminates `100%` of scratch (`0.0 MB`) and cuts CPU dispatch overhead `61×` (`1.53 s → 0.025 s`)**.
   - **Phase 6B (`Exp 011`):** Gauss `3M` Spinor (`1.14×` faster `Spinor_D1824` `K=4` `F+B` via ZERO-`Q_hat` `32×64` `Hyb3M`, Higham `4.08e-04` safe) + `128-bit` `float4` Metal 4 epilogues & `uint4` (`LDG.E.128`) CUDA WMMA loads (`8×` fewer LDGs) + Butterfly CSE (`R[D4]` `56 → 38` terms, `1.47×` fewer ops) + single-stream single-GCD **ARM64 NEON `INT8` `SDOT` `M=1` decode** beating Dense across ALL algebras on `D=2688` 8-proj L2-residency (**`Spinor` `2.00×`**, **`QuatH` `2.28×`**, **`Cl(3,0)` `2.34×`**, **`R[D4]` `3.29×` / `817.9 Eff GF/s` single-proj!**).
   - **Phase 6A (`Exp 010`):** `50/50` CPU/CUDA-mock + `13/13` Metal 4 torture gates + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` suites PASS (`0` warnings, `0` failures); fixed universal $O(d)$-invariant `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`).
   - **Phase 5B (`Exp 009`):** Production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) verified `18/18 PASS` on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
@@ -47,6 +48,7 @@
 | **`Phase 5B`** | Portable NVIDIA CUDA / Double-Buffered WMMA + `cuBLAS` Plug-In + `C4-POLAR` (`--cuda`) | **`[PROVEN]` (IR/Mock) / `[HYPOTHESIS]` (NVIDIA)** | [Exp 009](./research/experiments/009-phase5b-cuda-codegen.md): `wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` pass `-Werror` + `std::barrier` WMMA & Column-Major cuBLAS host mock (**`17/17 PASS`**), exported at [v0.5_cuda](./exports/cirnomars_v0.5_cuda/MANIFEST.md); run `./tools/run_cuda_bench.sh` via [CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md) |
 | **`Phase 6A`** | Adversarial Torture Suite (`NaN`, Edge Tiles, Exotic Algebras, Degenerate `PolarNS5`) & Sanitizers | **`[PROVEN]`** | [Exp 010](./research/experiments/010-phase6a-torture-sanitizers.md): `50/50` CPU/CUDA-mock + `13/13` Metal 4 + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` PASS (`0` failures); caught & fixed universal `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`) |
 | **`Phase 6B`** | Gauss `3M` Spinor/`Cl(3,0)`, `128-bit` Epilogues & WMMA `uint4`, NEON `INT8` `SDOT` `M=1` GEMV, Butterfly CSE | **`[PROVEN]`** | [Exp 011](./research/experiments/011-phase6b-3m-spinor-vec128-neon-sdot.md): `11/11` Metal 4/NEON + `18/18` CUDA mock + `4/4` sanitizers PASS; `Spinor_D1824` `Hyb3M` **`1.14×`** vs `4M`, `R[D4]` CSE `56→38` terms, 8-proj `D=2688` `M=1` `W8A8` `SDOT` beats Dense **`2.00×–3.29×`** (up to `817.9 Eff GF/s`!) |
+| **`Phase 7`** | 1-Dispatch Tile-Fused Metal (`0 B` Scratch), Stage 1C Octonions (`R=32/64`), Spacetime `Cl(3,1)`, `wedderburn_mps.h`, 30-Epoch Training Audit | **`[PROVEN]`** | [Exp 012](./research/experiments/012-phase7-fused1d-octonion-mps.md): `24/24` 1D-fused + `6/6` MPS-Factored + FP64 + `test-sanitizers` PASS; `1024^3` hits **`51.0 TF/s`** (`R[D4]`) & **`49.3 TF/s`** (`Cl(3,1)`); 30-epoch `Cl(3,1)` training **`0.507 s`** (`M4 Packed`, `4.15×`) & **`0.0 MB` scratch / `0.025 s` CPU dispatch** (`1D Tile-Fused`, `R²=0.9838` FP32 parity) |
 
 ---
 

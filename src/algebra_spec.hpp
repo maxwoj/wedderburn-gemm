@@ -377,6 +377,75 @@ inline AlgebraSpec make_pga3d() {
   return a;
 }
 
+// Clifford Algebra Cl(3,1) (Spacetime Algebra, dim = 16): Cl(3,1) ~= M_4(R)
+// Generators: e_0^2 = e_1^2 = e_2^2 = +1 (bits 0..2), e_3^2 = -1 (bit 3), anticommuting.
+// Exact Wedderburn-Artin rank: 4^3 = 64 vs 16^2 = 256 (-75.0% FLOPs, 4.00x cut, 16x wt cut).
+inline AlgebraSpec make_spacetime_cl31() {
+  AlgebraSpec a;
+  a.name = "Cl(3,1)";
+  a.dim = 16;
+  a.basis_names.resize(16);
+  for (int m = 0; m < 16; ++m) {
+    if (m == 0) { a.basis_names[m] = "1"; continue; }
+    std::string bn = "e";
+    for (int bit = 0; bit < 4; ++bit) if (m & (1 << bit)) bn += std::to_string(bit);
+    a.basis_names[m] = bn;
+  }
+  a.T.assign(16UL * 16 * 16, 0.0);
+  const double sig[4] = {1.0, 1.0, 1.0, -1.0};
+  for (int maskA = 0; maskA < 16; ++maskA) {
+    for (int maskB = 0; maskB < 16; ++maskB) {
+      int swaps = 0;
+      for (int bitB = 0; bitB < 4; ++bitB) {
+        if ((maskB >> bitB) & 1) {
+          for (int bitA = bitB + 1; bitA < 4; ++bitA) {
+            if ((maskA >> bitA) & 1) ++swaps;
+          }
+        }
+      }
+      double coeff = (swaps % 2 == 0) ? 1.0 : -1.0;
+      int overlap = maskA & maskB;
+      for (int bit = 0; bit < 4; ++bit) {
+        if ((overlap >> bit) & 1) coeff *= sig[bit];
+      }
+      a.at(maskA, maskB, maskA ^ maskB) = coeff;
+    }
+  }
+  return a;
+}
+
+// Non-Associative Octonions O = H (+) l*H (dim = 8) via Cayley-Dickson doubling:
+//   (a, b) * (c, d) = (a*c - conj(d)*b, d*a + b*conj(c))
+// Alternative norm-multiplicative composition algebra; strictly non-associative (assoc_err = 2.0).
+// Basis: {1, i, j, k, l, il, jl, kl} where lower 0..3 = H and upper 4..7 = l*H.
+inline AlgebraSpec make_octonion() {
+  AlgebraSpec H = make_quaternion();
+  AlgebraSpec a;
+  a.name = "O";
+  a.dim = 8;
+  a.basis_names = {"1", "i", "j", "k", "l", "il", "jl", "kl"};
+  a.T.assign(512, 0.0);
+  const double conj_sgn[4] = {1.0, -1.0, -1.0, -1.0};
+
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      for (int k = 0; k < 4; ++k) {
+        double h_ijk = H.at(i, j, k);
+        if (h_ijk == 0.0) continue;
+        // 1. (a, 0) * (c, 0) = (a*c, 0)
+        a.at(i, j, k) += h_ijk;
+        // 2. (0, b) * (0, d) = (-conj(d)*b, 0): d is index i in H(i,j,k), b is index j
+        a.at(4 + j, 4 + i, k) += -conj_sgn[i] * h_ijk;
+        // 3. (a, 0) * (0, d) = (0, d*a): d is index i in H(i,j,k), a is index j
+        a.at(j, 4 + i, 4 + k) += h_ijk;
+        // 4. (0, b) * (c, 0) = (0, b*conj(c)): b is index i, c is index j
+        a.at(4 + i, j, 4 + k) += conj_sgn[j] * h_ijk;
+      }
+    }
+  }
+  return a;
+}
+
 inline AlgebraSpec make_broken_nonassociative() {
   // Start from H and flip one sign to break associativity
   AlgebraSpec a = make_quaternion();

@@ -28,12 +28,14 @@ TEST_P5B    := $(BUILD_DIR)/test_phase5b_cuda_codegen
 TEST_TORT   := $(BUILD_DIR)/test_torture_suite
 TEST_TORT_M := $(BUILD_DIR)/test_torture_metal
 TEST_P6B    := $(BUILD_DIR)/test_phase6b_opt
+TEST_P7     := $(BUILD_DIR)/test_phase7_fused_octonion_mps
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
 CODEGEN_HDR := $(SRC_HEADERS) src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp
+P7_HDR      := $(CODEGEN_HDR) src/octonion_plan.hpp src/fused1d_codegen.hpp src/wedderburn_mps.h
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-cuda roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -112,6 +114,9 @@ $(TEST_TORT_M): tests/test_torture_metal.mm $(EXPORT_V05)/wedderburn_abi.h $(EXP
 $(TEST_P6B): tests/test_phase6b_opt.mm $(EXPORT_V06)/wedderburn_abi.h $(EXPORT_V06)/wedderburn_cpu.h $(EXPORT_V06)/wedderburn_kernels.metal $(CODEGEN_HDR) | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
+$(TEST_P7): tests/test_phase7_fused_octonion_mps.mm $(P7_HDR) examples/cl31.wb | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -133,7 +138,7 @@ test-phase4: generate-v04 $(TEST_P4)
 test-phase4b: $(TEST_P4B)
 	./$(TEST_P4B)
 
-test-phase5a: generate-v05 $(TEST_P5A)
+test-phase5a: $(TEST_P5A)
 	./$(TEST_P5A)
 
 test-phase5c: $(TEST_P5C)
@@ -149,10 +154,13 @@ test-torture: $(TEST_TORT) $(TEST_TORT_M)
 test-phase6b: $(TEST_P6B)
 	./$(TEST_P6B)
 
+test-phase7: $(TEST_P7)
+	./$(TEST_P7)
+
 SAN_FLAGS := -std=c++20 -O1 -g -fsanitize=undefined,bounds -fno-sanitize-recover=all -fno-omit-frame-pointer -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG -Wall -Wextra -Werror
 test-sanitizers: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh | $(BUILD_DIR)
 	$(CXX) $(SAN_FLAGS) -o $(BUILD_DIR)/wb_compile_san src/wb_compile.cpp
-	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/wb_compile_san $(BUILD_DIR)/gen_san --all --with-radical --cuda --spec examples/split_complex.wb --spec examples/cl20.wb --spec examples/pga2d.wb --spec examples/cyclic_c3.wb
+	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/wb_compile_san $(BUILD_DIR)/gen_san --all --with-radical --cuda --spec examples/split_complex.wb --spec examples/cl20.wb --spec examples/pga2d.wb --spec examples/cyclic_c3.wb --spec examples/cl31.wb
 	$(CXX) $(SAN_FLAGS) -o $(BUILD_DIR)/test_phase0_san tests/test_phase0_wedderburn.cpp
 	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase0_san
 	$(CXX) $(SAN_FLAGS) -pthread -o $(BUILD_DIR)/test_torture_san tests/test_torture_suite.cpp
@@ -167,7 +175,7 @@ test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b
+test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7
 
 clean:
 	rm -rf $(BUILD_DIR)

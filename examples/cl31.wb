@@ -1,0 +1,5 @@
+# Spacetime Algebra Cl(3,1) ~= M_4(R) (dim=16, 4.00x FLOP cut, 16x weight cut!)
+# Dirac / Lorentz relativistic spacetime algebra: e0^2=e1^2=e2^2=+1, e3^2=-1
+name Cl(3,1)
+slug cl31
+clifford 3 1 0
