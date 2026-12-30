@@ -15,6 +15,7 @@
 //   - Minimal left spinor-module Cl(3,0) -> C^2 bridges & On-GPU C4-POLAR PolarNS5 kernels
 
 #include "codegen.hpp"
+#include "polar_v08_codegen.hpp"
 #include "radical_decomp.hpp"
 
 #include <cmath>
@@ -778,7 +779,16 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "inline dim3 wb_cuda_grid_1d(uint32_t count) {\n"
       << "  return dim3(wb_ceil_div(count, 256U), 1U, 1U);\n"
       << "}\n"
-      << "inline dim3 wb_cuda_block_1d() { return dim3(256U, 1U, 1U); }\n\n"
+      << "inline dim3 wb_cuda_block_1d() { return dim3(256U, 1U, 1U); }\n"
+      << "inline dim3 wb_cuda_grid_herk_wmma(uint32_t G, uint32_t planes) {\n"
+      << "  return dim3(wb_herk_tri_tiles(G, 64U), 1U, planes);\n"
+      << "}\n"
+      << "inline dim3 wb_cuda_grid_herk_fp32(uint32_t G, uint32_t planes) {\n"
+      << "  return dim3(wb_herk_tri_tiles(G, 32U), 1U, planes);\n"
+      << "}\n"
+      << "inline dim3 wb_cuda_grid_aol_scales(uint32_t G) {\n"
+      << "  return dim3(G, 1U, 1U);\n"
+      << "}\n\n"
 
       // Utility kernels: cast, axpby, sum_sq, generic RM<->SoA, Spinor C^2 bridges
       << "__global__ void wb_cuda_cast_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t count) {\n"
@@ -960,6 +970,7 @@ inline std::string emit_wedderburn_cuda_cuh(
       detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_wmma_f16", true, d, false, true, sp.W, sp.V, sp.U);
       detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_wmma_f16", true, d, true, false, sp.U, sp.W, sp.V);
       detail::emit_cu_minmul_bridges(out, s, d, t.minmul_plan);
+      polar_v08::emit_polar_v08_cuda_leaf(out, s, d, sp);
     }
     detail::emit_cu_wb_pack_kernel(out, "wb_cuda_wbpack_" + s + "_f16", true, true, t.dec, false, false);
     detail::emit_cu_wb_pack_kernel(out, "wb_cuda_wbpack_" + s + "_f32", false, false, t.dec, false, false);
@@ -1213,6 +1224,47 @@ inline std::string emit_wedderburn_cuda_cublas_cuh() {
       << "    std::swap(d_X, d_Xn);\n"
       << "  }\n"
       << "  wb_cuda_polar_unpack_cl30_f32<<<wb_cuda_grid_2d(Na, Ka), wb_cuda_block_2d()>>>(d_X, d_U, {Ka, Na, 0U, 1.0f, 0.0f});\n"
+      << "}\n\n"
+      << "// Phase 8 (v0.8): Zero-CPU-Sync On-GPU CUDA Polar Express + AOL_QuatH Driver\n"
+      << "inline void polar_express_h_wmma_f16(const float* d_W, float* d_U, uint32_t Ka, uint32_t Na,\n"
+      << "                                     int polar_mode, int iters, bool aol_precond,\n"
+      << "                                     float* d_X0_f, __half* d_X0_h, float* d_X1_f, __half* d_X1_h,\n"
+      << "                                     float* d_A_f, __half* d_A_h, __half* d_B_h,\n"
+      << "                                     float* d_s_aol, float* d_part, float* d_sum, float safety = 1.01f) {\n"
+      << "  const uint32_t total = 4U * Ka * Na, tall = (Ka > Na) ? 1U : 0U, G = tall ? Na : Ka, K_g = tall ? Ka : Na;\n"
+      << "  const uint32_t n_part = std::min(256U, std::max(1U, wb_ceil_div(total, 256U)));\n"
+      << "  wb_cuda_sum_sq_part_f32<<<dim3(n_part), dim3(256U)>>>(d_W, d_part, total);\n"
+      << "  wb_cuda_sum_sq_final_f32<<<dim3(1U), dim3(256U)>>>(d_part, d_sum, n_part);\n"
+      << "  wb_cuda_polar_init_h_f32_f16<<<wb_cuda_grid_1d(total), wb_cuda_block_1d()>>>(\n"
+      << "      d_W, d_sum, d_X0_f, d_X0_h, {Ka, Na, 0U, tall, 0.0f, 0.0f, 0.0f, aol_precond ? 1.0f : safety});\n"
+      << "  bool have_A = false;\n"
+      << "  if (aol_precond) {\n"
+      << "    wb_cuda_herk_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_X0_h, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "    wb_cuda_polar_aol_scales_h_f32<<<wb_cuda_grid_aol_scales(G), dim3(256U)>>>(\n"
+      << "        d_A_f, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "    wb_cuda_polar_aol_apply_a_h_f32_f16<<<wb_cuda_grid_2d(G, G), wb_cuda_block_2d()>>>(\n"
+      << "        d_A_f, d_A_h, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "    wb_cuda_polar_aol_apply_x_h_f32_f16<<<wb_cuda_grid_2d(Na, Ka), wb_cuda_block_2d()>>>(\n"
+      << "        d_X0_f, d_X0_h, d_s_aol, {Ka, Na, G, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "    have_A = true;\n"
+      << "  }\n"
+      << "  float* xf_cur = d_X0_f; __half* xh_cur = d_X0_h;\n"
+      << "  float* xf_nxt = d_X1_f; __half* xh_nxt = d_X1_h;\n"
+      << "  for (int it = 0; it < iters; ++it) {\n"
+      << "    const WbPolarTriple tr = wb_get_polar_triple(polar_mode, it, iters, true);\n"
+      << "    if (!have_A) {\n"
+      << "      wb_cuda_herk_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "          xh_cur, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "    }\n"
+      << "    have_A = false;\n"
+      << "    wb_cuda_polar_b_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_A_h, d_A_f, nullptr, d_B_h, {G, G, G, tall, float(tr.a), float(tr.b), float(tr.c), safety});\n"
+      << "    wb_cuda_polar_x_h_wmma_f16<<<wb_cuda_grid_wmma(Ka, Na, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_B_h, xh_cur, xf_cur, xf_nxt, xh_nxt, {Ka, Na, G, tall, float(tr.a), float(tr.b), float(tr.c), safety});\n"
+      << "    std::swap(xf_cur, xf_nxt); std::swap(xh_cur, xh_nxt);\n"
+      << "  }\n"
+      << "  cudaMemcpyAsync(d_U, xf_cur, size_t(total) * 4, cudaMemcpyDeviceToDevice);\n"
       << "}\n"
       << "#endif  // !WB_CUDA_HOST_MOCK\n\n"
       << "}  // namespace wb_cuda\n";
