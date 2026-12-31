@@ -1,54 +1,64 @@
 # wedderburn-gemm — Architecture Overview
 
-> **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature
-> **Status:** Stages 0–4 Universal Zero-Dependency Algebraic Compiler CLI (`.wb` specs + Semisimple Maehara–Murota + Stage 1B Bremner Radical Quotient + GPU `C4-POLAR` + Minimal Spinor Modules + `v0.5` Fused `8M` `QuatH`) **`[PROVEN]`** (`Exp 001`–`008`)
+> **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature ([research/CREDITS.md](./research/CREDITS.md))
+> **License:** [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)
+> **Status:** Universal Zero-Dependency Algebraic GEMM Compiler (`v0.9`: Stages 0–4 + Stage 1B Bremner Radicals + Stage 1C Octonions + Metal 4 / NEON / CUDA / C11 ABI + `HERK`/`AOL+PE4` + Sub-Byte `NF4`/`NF3`/`NVFP4` + `wb_autotune`) — **`[PROVEN]`** on Apple M5 Pro & CUDA Host-Mock (`Exp 001`–`014`); real NVIDIA silicon timings remain **`[HYPOTHESIS]`**.
 
 ---
 
 ## 1. Core Motivation (Why Algebraic GEMMs?)
 
-In modern neural networks and our companion **`CirnoMars`** spinor engine (`Exp 017`), once custom dynamical kernels are fused, **dense real GEMMs** ($C = AB$, $W \in \mathbb{R}^{D \times D}$) become the primary wall — both in GPU execution time (`53.3%` in `CirnoMars Exp 017`) and in memory footprint/bandwidth.
+In compact neural architectures such as **`CirnoMars`**, once custom dynamical kernels are fused, **dense real GEMMs** ($C = AB$, $W \in \mathbb{R}^{D \times D}$) become the primary bottleneck in both memory footprint and execution time.
 
-When a linear operator respects the multiplication law of a $d$-dimensional real associative algebra $\mathcal{A}$ ($\mathbb{C}$, $\mathbb{H}$, $\mathbb{R}[D_4]$, $\mathrm{Cl}(3,0)$):
-- Parameter storage and DRAM weight reads drop by **`d×`** (`2×`, `4×`, `8×`) for the exact same effective feature width!
-- Arithmetic intensity (`FLOP/Byte`) jumps from `~40–100` up to **`680–2,730 FLOP/B`**, pushing Apple Silicon GPUs cleanly into the **`88%–96%` ALU compute-bound regime at only `1%–4%` DRAM bandwidth** (as demonstrated by `@ElliotHaisee` on M3 Pro).
-- For **`CirnoMars`**, this allows **`4×–8×` wider spinor cores** (`~68M–136M`-equivalent width) to fit inside the exact same **`16 MiB` L2/SLC and ANE SRAM** tier while preserving exact non-Abelian Clifford/quaternion geometric structure.
+When a linear operator respects the multiplication law of a $d$-dimensional real algebra $\mathcal{A}$ ($\mathbb{C}$, $\mathbb{H}$, $\mathrm{Cl}(3,0)$, $\mathbb{R}[D_4]$, $\mathrm{Cl}(3,1)$, $\mathbb{D}\mathbb{H}$, $\mathrm{Cl}(3,0,1)$, $\mathbb{O}$):
+- Parameter storage and weight reads drop by **`d×`** (`2×`–`16×`) for the exact same effective feature width `D`.
+- Combining `4×–8×` algebraic compression with sub-byte weight coding (`NF4_G32` `0.5625 B/w`, `NF3_G16_U8` `0.4375 B/w`, `NVFP4_G16` `0.5625 B/w`) yields **`28×–73×` total weight compression** vs. dense FP32 with **`0 B` full-weight dequantization buffers**, keeping wide `D = 3072` (`26.88M`) models resident inside Apple Silicon L2/SLC (`11.9–15.2 MiB`) and Blackwell `96 MiB` L2 (`14.42 MiB`).
+- Arithmetic intensity (`FLOP/Byte`) jumps into the ALU compute-bound regime on GPUs (`1%–4.5%` DRAM WtBW), pushing effective throughput past dense hardware FP16 peak on block-decomposable algebras (`47.9 Eff TF/s` on `Cl(3,0)`, `49.3 Eff TF/s` on `Cl(3,1)`, `68.8 Eff TF/s` on 3D PGA, **`102.05 Eff TF/s`** on `R[D4]` on Apple M5 Pro).
 
 ---
 
-## 2. Four-Stage Compiler Pipeline (`[PROVEN]` — `Exp 001`–`003`)
+## 2. Five-Stage Compiler Pipeline (`[PROVEN]` — `Exp 001`–`014`)
 
 ```text
-Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k)
+Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k) or .wb Spec
   │
   ▼  Stage 0: Axiom & Involution Verifier (FP64)
-  │    - Verify associativity & *-involution closure (L_x^T in A)
+  │    - Verify associativity, unitality, & *-involution closure (L_x^T in A)
+  │    - Fail-closed rejection of unsupported non-square-zero radicals (e.g. R[x]/(x^3))
   │
-  ▼  Stage 1: Orthogonal Wedderburn-Artin Splitting (Maehara & Murota 2010/2011)
-  │    - Compile-time FP64 commutant nullspace + symmetric eigendecomposition
-  │    - Construct Q in O(d) (kappa_2 = 1) splitting A -> ⊕_λ M_{n_λ}(D_λ)
-  │    - Optional butterfly canonicalizer snapping Q to sparse {0, ±1} transforms
-  │      * R[D_4]  -> R^4 ⊕ M_2(R)   (64 -> 12 real GEMMs, 5.33x exact FLOP cut)
-  │      * Cl(3,0) -> M_2(C)         (64 -> 32 real GEMMs [4M] / 16 on C^2 spinors)
+  ▼  Stage 1 / 1B / 1C: Orthogonal Algebraic Factorization (kappa_2 = 1)
+  │    - Stage 1  (Semisimple *-alg): Maehara & Murota (2010/2011) -> ⊕_λ M_{n_λ}(D_λ)
+  │      + Butterfly CSE (R[D4] 56->38 ops) & minimal left spinor modules (Cl(3,0) -> C^2)
+  │    - Stage 1B (Square-zero N^2=0): Bremner trace-form radical ker(G) + polar skew-dual
+  │      (Dual, DH(SE3), 2D/3D PGA Cl(3,0,1) with auto-discovered tau in O(s))
+  │    - Stage 1C (Non-associative): Cayley-Dickson Octonions O at exact R = 32/64 (-50%)
   │
-  ▼  Stage 2: Division-Algebra Leaf Lowering (D_λ in {R, C, H})
-  │    - Precision-gated by Higham (1992) stability bounds:
-  │      * simdgroup_matrix FP16->FP32 / Metal 4: stable 4M/1M (C) & 16M (H)
-  │      * FP32 FMA / ARM NEON / FP64: min_mul 3M (C, R=3) & Howell-Lafon 8M (H, R=8)
+  ▼  Stage 2: Division-Algebra Lowering & Sub-Byte Weight Coding
+  │    - Precision-gated by Higham (1992): STABLE (4M/16M) vs MIN_MUL (Gauss 3M / Howell-Lafon 8M)
+  │    - Sub-byte weight layouts (0 B dequant buffers): NF4_G32, NF3_G16_U8, Blackwell NVFP4_G16
   │
-  ▼  Stage 3: Automatic Exact Adjoint / Backward Pass (Burgisser-Clausen-Shokrollahi 1997)
-  │    - Bilinear cyclic duality on (U, V, W) tensors -> exact dL/dA & dL/dB
-  │    - Wedderburn adjoint via Q^T and Hermitian/quaternion conjugate †
+  ▼  Stage 3: Automatic Exact Adjoints & Orthogonal C4-POLAR
+  │    - Burgisser-Clausen-Shokrollahi (1997) cyclic-transpose duality -> exact dL/dA & dL/dB
+  │    - Native upper-triangle Hermitian HERK/HERSQ (||A-A^*||_max == 0) + fused AOL + Polar Express
   │
-  ▼  Stage 4: Multi-Backend Codegen & Mandatory Verification Suite
-       - Emits standalone C++20 FP64, ARM64 NEON, and Apple Metal (.metal) kernels
-       - Runs 10,000 random products + unaligned (103x19x99) GEMM + FD gradcheck + Roofline
+  ▼  Stage 4: Zero-Spill Autotuner (`wb_autotune`) & Multi-Backend Codegen (`wb_compile`)
+       - Pure-C++20 -fno-exceptions -fno-rtti 3D Pareto schedule lockfile (6 target architectures)
+       - Standalone headers & shaders:
+           wedderburn_abi.h         (C++20 / MSL / CUDA ABI, wb_diagnose_support, WB_AUTOTUNE_LOCK)
+           wedderburn_c_api.h       (Pure C11 flat extern "C" wrapper, -fno-exceptions -fno-rtti)
+           wedderburn_cpu.h         (FP64 oracle + ARM64 NEON FP32 / W8A8 SDOT / NF4_G32 / NF3_G16_U8)
+           wedderburn_kernels.metal (Metal 3/4: 234 kernels incl. Hyb8M/3M, HERK/AOL+PE4, NF4_G32)
+           wedderburn_fused1d.metal (24 single-dispatch 0 B-scratch tile-fused Metal kernels)
+           wedderburn_octonion.h    (Standalone non-associative Octonions O, R=32/64)
+           wedderburn_mps.h         (Optional Apple MPS-Factored plug-in)
+           wedderburn_cuda.cuh      (Zero-dep CUDA/WMMA + HERK/AOL+PE4 + sm_120a NVFP4_G16)
+           wedderburn_cuda_cublas.cuh (Optional -lcublas plug-in + zero-sync Polar Express driver)
 ```
 
 ---
 
-## 3. Clean Integration Contract with `CirnoMars`
+## 3. Clean Consumer Integration Contract
 
-1. `wedderburn-gemm` develops, verifies, and benchmarks all algebraic kernels independently in `~/Projects/CirnoBrain/wedderburn-gemm`.
-2. When an algebra backend (e.g., $\mathbb{H}$ or $\mathrm{Cl}(3,0)$ `FP16 → FP32` Metal 4 + FP64 reference) passes all 5 verification gates, `wedderburn-gemm` exports a self-contained header/shader bundle (`generated/wg_<alg>.metal` + `generated/wg_<alg>.h`).
-3. `CirnoMars` imports only those generated artifacts for controlled A/B ablations (`Exp 020`: Dense Real vs. Quaternion $\mathbb{H}$ vs. Clifford $\mathrm{Cl}(3,0)$ projections at matched byte budget & matched width) without coupling build systems.
+1. `wedderburn-gemm` develops, verifies, sanitizes, and benchmarks all algebraic passes and generated kernels independently.
+2. Verified releases are frozen as immutable, SHA-256-checked drop-in bundles under `exports/cirnomars_v0.1/` through [`exports/cirnomars_v0.9/`](./exports/cirnomars_v0.9/MANIFEST.md) (each new version is a 100% backward-compatible superset of the previous one).
+3. Downstream consumers (`CirnoMars`, graph compilers via pure C11 `wedderburn_c_api.h`, or standalone C++20 `-fno-exceptions -fno-rtti` runtimes) vendor only the locked export bundle with zero build-system coupling.

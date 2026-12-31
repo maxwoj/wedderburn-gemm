@@ -36,7 +36,7 @@
 
 ---
 
-## 2. `CirnoMars` Contract Checklist (`CONTRACT_VERSION v0.1 / v0.2`)
+## 2. `CirnoMars` Contract Checklist (`CONTRACT_VERSION v0.1` – `v0.9`)
 
 | Contract Item | Requirement Summary | Status | Evidence / Experiment Log |
 | :---: | :--- | :---: | :--- |
@@ -64,8 +64,10 @@
 
 ---
 
-## 3. Ready-to-Paste Kickoff Prompt for Next Session (Phase 3 — `CirnoMars Exp 020` Integration)
+## 3. Latest Consumer Handoff (`exports/cirnomars_v0.9/`)
 
-When continuing in `../MARS` (`CirnoMars`), paste:
+Downstream consumers (`CirnoMars` or any C11/C++20 `-fno-exceptions -fno-rtti` runtime) can vendor [`exports/cirnomars_v0.9/`](./exports/cirnomars_v0.9/MANIFEST.md) directly as a 100% backward-compatible drop-in superset of `v0.8`:
 
-> Read `AGENTS.md`, `research/specs/wedderburn-gemm-contract.md`, and `../wedderburn-gemm/exports/cirnomars_v0.2/MANIFEST.md`. Import the verified `exports/cirnomars_v0.2/` bundle (`wedderburn_abi.h`, `wedderburn_cpu.h`, `wedderburn_kernels.metal`) into `prototypes/phase5/generated_wb/`, verify its SHA-256 checksums, and design `Exp 020a` (Quaternion $\mathbb{H}$, `4×` weight compression) and `Exp 020b` (Clifford $\mathrm{Cl}(3,0) \cong M_2(\mathbb{C})$, `8×` weight compression with persistent Wedderburn-packed weights) controlled A/B ablations against our dense real baseline on `V3_spinD1_haar` at matched byte budget and matched effective width `D`.
+- **Verify integrity:** Run `./tools/check_clean_release.sh` (verifies all `10` SHA-256 checksums in `exports/cirnomars_v0.9/MANIFEST.md` and `0` PII/path leaks).
+- **C++20 / Metal 4 / CUDA integration:** Include `wedderburn_abi.h`, `wedderburn_cpu.h`, `wedderburn_kernels.metal` (and optionally `wedderburn_cuda.cuh`, `wedderburn_fused1d.metal`, `wedderburn_octonion.h`, `wedderburn_mps.h`).
+- **Pure C11 / external graph-compiler integration:** Include `wedderburn_c_api.h` and compile one C++20 `-fno-exceptions -fno-rtti` translation unit with `#define WB_C_API_IMPLEMENTATION` to link `wb_c_diagnose_support`, `wb_c_gemm_fwd`, `wb_c_gemv_sdot`, `wb_c_gemv_nf4`, and `wb_c_gemv_nf3`.
