@@ -39,13 +39,15 @@ TEST_P9     := $(BUILD_DIR)/test_phase9_v09_subbyte_metal
 TEST_P9_CU  := $(BUILD_DIR)/test_phase9_cuda_nvfp4
 TEST_P9_C   := $(BUILD_DIR)/test_phase9_c11_abi
 TEST_P9_AT  := $(BUILD_DIR)/test_phase9_autotune
+TEST_P10    := $(BUILD_DIR)/test_phase10_abelian_lean
+TEST_P10_M  := $(BUILD_DIR)/test_phase10_abelian_metal
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/polar_v08_codegen.hpp src/subbyte_v09_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/abelian_butterfly.hpp src/polar_v08_codegen.hpp src/subbyte_v09_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
 P7_HDR      := $(CODEGEN_HDR) src/wedderburn_mps.h
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune check-clean-release test-cuda roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune test-phase10 verify-lean check-clean-release test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -161,6 +163,12 @@ $(TEST_P9_C): tests/test_phase9_c11_caller.c tests/test_phase9_c_api_impl.cpp $(
 $(TEST_P9_AT): tests/test_phase9_autotune.cpp src/wb_autotune.hpp $(WB_AUTOTUNE) $(WB_COMPILE) | $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -pedantic -o $@ $<
 
+$(TEST_P10): tests/test_phase10_abelian_lean.cpp src/abelian_butterfly.hpp src/spec_parser.hpp src/bilinear_plan.hpp src/octonion_plan.hpp formal/lean4/WedderburnCerts.lean examples/boolean32.wb examples/cyclic32.wb | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -o $@ $<
+
+$(TEST_P10_M): tests/test_phase10_abelian_metal.mm src/abelian_butterfly.hpp src/spec_parser.hpp examples/boolean32.wb examples/cyclic32.wb | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -223,6 +231,13 @@ test-phase9: $(TEST_P9) $(TEST_P9_CU) $(TEST_P9_C) $(TEST_P9_AT)
 	./$(TEST_P9_C)
 	./$(TEST_P9_AT)
 
+verify-lean:
+	./tools/verify_lean_certs.sh
+
+test-phase10: $(TEST_P10) $(TEST_P10_M) verify-lean
+	./$(TEST_P10)
+	./$(TEST_P10_M)
+
 check-clean-release:
 	./tools/check_clean_release.sh
 
@@ -246,6 +261,8 @@ test-sanitizers: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh | $(BUILD_DIR)
 	clang -std=c11 -O1 -g -fsanitize=undefined,bounds -fno-sanitize-recover=all -Wall -Wextra -Werror -c tests/test_phase9_c11_caller.c -o $(BUILD_DIR)/test_phase9_c_call_san.o
 	$(CXX) $(SAN_FLAGS) -fno-exceptions -fno-rtti $(BUILD_DIR)/test_phase9_c_impl_san.o $(BUILD_DIR)/test_phase9_c_call_san.o -o $(BUILD_DIR)/test_phase9_c_san
 	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase9_c_san
+	$(CXX) $(SAN_FLAGS) -o $(BUILD_DIR)/test_phase10_san tests/test_phase10_abelian_lean.cpp
+	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase10_san
 
 test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 	nvcc -O3 -std=c++20 -arch=native tests/test_cuda_parity.cu -lcublas -o $(BUILD_DIR)/test_cuda_parity
@@ -254,7 +271,7 @@ test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 check-clean-release
+test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 test-phase10 check-clean-release
 
 clean:
 	rm -rf $(BUILD_DIR)

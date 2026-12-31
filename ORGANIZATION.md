@@ -21,6 +21,7 @@ wedderburn-gemm/
 │   ├── octonion_plan.hpp            #   Stage 1C Cayley-Dickson non-associative Octonions (R = 32/64)
 │   ├── bilinear_plan.hpp            #   Stage 2/3 bilinear (U,V,W) lowering & cyclic-transpose adjoints
 │   ├── polar_ns5.hpp                #   FP64 C4-POLAR orthogonal block-diagonalization verifier
+│   ├── abelian_butterfly.hpp        #   Phase 10 bounded-coeff O(d log d) FWHT/Radix-2/Good-Thomas CRT pass
 │   ├── polar_v08_codegen.hpp        #   Phase 8 Hermitian HERK/HERSQ, AOL, & fused Polar Express emitter
 │   ├── subbyte_v09_codegen.hpp      #   Phase 9 NF4_G32, NF3_G16_U8, NVFP4_G16, C11 ABI & diagnostics
 │   ├── fused1d_codegen.hpp          #   Phase 7 1-dispatch tile-fused (0 B scratch) Metal emitter
@@ -31,7 +32,8 @@ wedderburn-gemm/
 │   ├── wb_autotune.hpp              #   Pure-C++20 -fno-exceptions -fno-rtti zero-spill 3D Pareto autotuner
 │   ├── wb_autotune_cli.cpp          #   Standalone `wb_autotune` CLI driver
 │   └── wb_compile.cpp               #   Standalone `wb_compile` CLI driver
-├── examples/                        # Custom .wb algebra specs (cl20, cl31, pga2d, split_complex, cyclic_c3, bad_rx3)
+├── examples/                        # Custom .wb specs (cl20, cl31, pga2d, boolean32, cyclic32, split_complex, cyclic_c3, bad_rx3)
+├── formal/lean4/                    # Zero-Mathlib Lean v4.34.1 constructive bilinear certificates (WedderburnSpec/Certs/AxiomAudit)
 ├── exports/                         # Immutable, SHA-256-verified drop-in release bundles:
 │   ├── cirnomars_v0.1/ .. v0.8/     #   Historical locked bundles (untouched)
 │   └── cirnomars_v0.9/              #   Latest v0.9 superset bundle + MANIFEST.md + wb_schedule_lock.json
@@ -39,6 +41,7 @@ wedderburn-gemm/
 ├── benchmarks/                      # Empirical Apple Silicon roofline & all-algebra GEMM benchmarks
 ├── tools/                           # Automation scripts:
 │   ├── check_clean_release.sh       #   Zero-PII / zero-path-leak / SHA-256 manifest hygiene gate
+│   ├── verify_lean_certs.sh         #   3-layer Lean v4.34.1 kernel & constructive axiom audit gate
 │   └── run_cuda_bench.sh            #   One-command NVIDIA GPU sm_XX build & cuBLAS parity/roofline runner
 ├── docs/                            # Operational guides (CLOUD_NVIDIA_GOOGLE_GUIDE.md)
 └── research/

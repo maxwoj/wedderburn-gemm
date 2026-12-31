@@ -1,0 +1,5 @@
+# Cyclic Group Algebra R[C_32] (dim = 32)
+# Triggers Phase 10 O(d log d) bounded-coefficient orthogonal Radix-2 Real-DFT butterfly
+name R[C_32]
+slug cyclic32
+cyclic 32

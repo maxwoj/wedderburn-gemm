@@ -15,7 +15,8 @@
 - **Multi-Core ARM64 NEON** (`FP32`, single-stream **`W8A8 SDOT`**, and sub-byte **`NF4_G32`** & **`NF3_G16_U8`** with `0 B` dequant buffers)
 - **Apple Metal 3 & Metal 4** (`FP32`, `simdgroup_matrix FP16→FP32`, Metal 4 `mpp::tensor_ops`, `Hyb8M`/`Hyb3M` Direct-RM epilogue fusion, 1-dispatch `0 B`-scratch tile-fused kernels, in-register **`NF4_G32`** tile unpack, native upper-triangle **`HERK`/`HERSQ`** + fused **`AOL` + `Polar Express`**, and optional **`wedderburn_mps.h`**)
 - **Portable NVIDIA CUDA / WMMA (`sm_70`–`sm_120a`)** (`wedderburn_cuda.cuh` + optional `wedderburn_cuda_cublas.cuh`, including `HERK`/`AOL+PE4` and Blackwell `sm_120a` **`NVFP4_G16`** PTX with bit-exact portable C++ fallback — host-mock `[PROVEN]`, real NVIDIA silicon `[HYPOTHESIS]`)
-- **Downstream Graph-Compiler ABI (`v0.9`)** — strictly `-fno-exceptions -fno-rtti` C++20 headers, pure C11-linkable flat `extern "C"` wrapper (`wedderburn_c_api.h`), structured `wb_diagnose_support(...)`, and a zero-spill 3D Pareto schedule autotuner (`wb_autotune`).
+- **Formal Verification & Abelian Fast-Path (`v0.10`):** Constructive **Lean `v4.34.1`** kernel certificates (`formal/lean4/`, `tools/verify_lean_certs.sh`: `8/8` theorems certifying `Gauss 3M`, `Howell–Lafon 8M`, `Cayley–Dickson Octonion 32M`, Octonion non-associativity & alternativity, and universal BCS cyclic-transpose adjoints with `0` `sorryAx` and `0` `Classical.choice`, drift-locked to C++ tables) + automatic bounded-coefficient ($\kappa_2 = 1$, $|c| \le 1$) $O(d \log d)$ abelian butterfly pass (`FWHT`, `Radix-2`, `Good–Thomas CRT` up to `d=256`).
+- **Downstream Graph-Compiler ABI (`v0.9`):** Strictly `-fno-exceptions -fno-rtti` C++20 headers, pure C11-linkable flat `extern "C"` wrapper (`wedderburn_c_api.h`), structured `wb_diagnose_support(...)`, and a zero-spill 3D Pareto schedule autotuner (`wb_autotune`).
 
 ---
 
@@ -42,11 +43,14 @@ Plus **arbitrary user-defined `.wb` algebra specs** (e.g., `examples/split_compl
 Zero external dependencies (pure C++20 + macOS Apple Metal / Accelerate frameworks):
 
 ```bash
-# 1. Run all 11 cross-phase verification suites (Phases 0..9 + clean-release hygiene gate)
+# 1. Run all 12 cross-phase verification suites (Phases 0..10 + Lean 4 kernel gate + clean-release hygiene gate)
 make test
 
-# 2. Run strict sanitizer suite (8 binaries: UBSan + BoundsSan + libc++-debug + MallocGuardEdges/MallocScribble)
+# 2. Run strict sanitizer suite (9 binaries: UBSan + BoundsSan + libc++-debug + MallocGuardEdges/MallocScribble)
 make test-sanitizers
+
+# 2b. Independently run the Lean v4.34.1 formal certificate & constructive axiom audit
+make verify-lean
 
 # 3. Run the zero-spill multi-objective schedule autotuner (-fno-exceptions -fno-rtti)
 ./build/wb_autotune --default-sweep --out build/my_lock.json
@@ -96,4 +100,5 @@ clifford 2 0 1
 - [research/README.md](./research/README.md) — Complete index of specifications (`research/specs/`) and experiment logs (`Exp 001`–`Exp 014`).
 - [research/CREDITS.md](./research/CREDITS.md) — Canonical provenance & mathematical literature registry.
 - [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md) — Runbook for cloud NVIDIA CUDA/cuBLAS benchmarking (`./tools/run_cuda_bench.sh`).
+- [tools/verify_lean_certs.sh](./tools/verify_lean_certs.sh) — 3-layer Lean `v4.34.1` kernel & constructive axiom audit for [formal/lean4/](./formal/lean4/WedderburnCerts.lean).
 - [tools/check_clean_release.sh](./tools/check_clean_release.sh) — Automated zero-PII, zero-path-leak, and SHA-256 manifest verification gate.

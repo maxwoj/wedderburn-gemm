@@ -4,9 +4,11 @@
 // Supports arbitrary finite-dimensional real associative algebras via:
 //   - Sparse structure-constant tables: `T i j k val` (e_i * e_j += val * e_k)
 //   - Clifford algebra generator shortcut: `clifford p q r` (Cl(p,q,r), dim = 2^(p+q+r))
-//   - Cyclic group algebra shortcut: `cyclic n` (R[C_n], dim = n)
+//   - Cyclic group algebra shortcut: `cyclic n` (R[C_n], dim = n <= 256)
+//   - Elementary abelian 2-group shortcut: `boolean k` / `wht k` (R[(Z/2)^k], dim = 2^k <= 256)
 // Comments start with `#`. Zero external dependencies.
 
+#include "abelian_butterfly.hpp"
 #include "algebra_spec.hpp"
 
 #include <algorithm>
@@ -67,7 +69,7 @@ inline AlgebraSpec make_clifford_pqr(int p, int q, int r, const std::string& cus
 
 // Cyclic group algebra R[C_n] (e_i * e_j = e_{(i+j) mod n})
 inline AlgebraSpec make_cyclic_group(int n, const std::string& custom_name = "") {
-  if (n < 1 || n > 32) throw std::runtime_error("R[C_n] requires 1 <= n <= 32");
+  if (n < 1 || n > 256) throw std::runtime_error("R[C_n] requires 1 <= n <= 256");
   AlgebraSpec alg;
   alg.name = custom_name.empty() ? ("R[C_" + std::to_string(n) + "]") : custom_name;
   alg.dim = n;
@@ -149,6 +151,14 @@ inline ParsedAlgebraSpec parse_wb_spec_file(const std::string& path) {
         throw std::runtime_error(path + ":" + std::to_string(lineno) + ": expected `cyclic n`");
       }
       alg = make_cyclic_group(n, name);
+      dim = alg.dim;
+      built_shortcut = true;
+    } else if (kw == "boolean" || kw == "wht") {
+      int k = 0;
+      if (!(iss >> k)) {
+        throw std::runtime_error(path + ":" + std::to_string(lineno) + ": expected `boolean k`");
+      }
+      alg = abelian::make_boolean_group(k, name);
       dim = alg.dim;
       built_shortcut = true;
     } else {

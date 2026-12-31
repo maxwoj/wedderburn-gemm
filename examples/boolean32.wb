@@ -1,0 +1,5 @@
+# Elementary Abelian 2-Group Algebra R[(Z/2)^5] (Walsh-Hadamard, dim = 32)
+# Triggers Phase 10 O(d log d) bounded-coefficient orthogonal FWHT butterfly (160 ops vs 2048 dense)
+name R[(Z/2)^5]
+slug boolean32
+boolean 5
