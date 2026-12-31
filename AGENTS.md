@@ -56,7 +56,7 @@ No generated kernel or algebraic pass may be marked `[PROVEN]` until it passes *
 ## 5. Experiment Logging & Mandatory Adversarial / Hostile Review
 
 1. Every experiment gets a numbered log in `research/experiments/NNN-<slug>.md` using [000-template.md](./research/experiments/000-template.md).
-2. Never commit compiled binaries, `.metallib`, or large logs (see `.gitignore`). This repo is **private**.
+2. Never commit compiled binaries, `.metallib`, or large logs (see `.gitignore`). This repository is licensed under **`MIT + NO CLAUDE License (MITNC-1.0)`** ([LICENSE](./LICENSE)) and must pass `./tools/check_clean_release.sh` before any public push.
 3. Before promoting any result from `[HYPOTHESIS]` to `[PROVEN]`, write an explicit **5-Class Adversarial / Hostile Review** into the experiment log auditing:
    - **(1) Metric & Roofline Confounds** (effective vs. executed FLOPs, warmup/caching illusions, DRAM traffic accounting),
    - **(2) Baseline Fairness** (apples-to-apples vs. Apple MPS / Metal 4 dense GEMM on identical shapes & precision),

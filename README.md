@@ -1,7 +1,8 @@
 # wedderburn-gemm
 
-> **Status:** Private Companion Repository to [`CirnoMars`](https://github.com/maxwoj/CirnoMars)
-> **Origin:** `[OUR IDEA: wedderburn-gemm]` (clean-room C++20 algebraic compiler inspired by `@ElliotHaisee`'s Apple Metal finite-dimensional algebra benchmarks and `@cirnosad`'s abstract-algebraic AI architecture)
+> **License:** [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)
+> **Status:** Public Standalone Companion Compiler to `CirnoMars` (current locked export: [`exports/cirnomars_v0.9/`](./exports/cirnomars_v0.9/MANIFEST.md))
+> **Origin:** `[OUR IDEA: wedderburn-gemm]` (100% clean-room C++20 algebraic compiler inspired by `@ElliotHaisee`'s Apple Metal finite-dimensional algebra benchmarks and `@cirnosad`'s abstract-algebraic AI architecture)
 > **Discipline:** Strict epistemic, provenance, and verification rules in [AGENTS.md](./AGENTS.md).
 
 ---
@@ -69,3 +70,4 @@ clifford 2 0 1
 - [ORGANIZATION.md](./ORGANIZATION.md) — Canonical directory layout and build rules.
 - [research/CREDITS.md](./research/CREDITS.md) — Canonical provenance ledger (tracking `@ElliotHaisee`, `@cirnosad`, and verified mathematical literature).
 - [research/notes/elliothaisee-x-notes.md](./research/notes/elliothaisee-x-notes.md) — Tracking log for `@ElliotHaisee`'s X benchmarks & breadcrumbs.
+- [LICENSE](./LICENSE) — `MIT + NO CLAUDE License (MITNC-1.0)`.

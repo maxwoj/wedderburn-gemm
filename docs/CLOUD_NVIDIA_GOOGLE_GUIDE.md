@@ -28,8 +28,8 @@ Run this cell:
 ```
 You should see e.g. `Tesla T4` (`sm_75`) or `NVIDIA L4` (`sm_89`) and CUDA `12.x`.
 
-### Step 3: Get `wedderburn-gemm` onto the Colab Machine (Private Repo Safe!)
-Because `wedderburn-gemm` is a **private repository**, choose **one** of these two safe methods (never paste your GitHub password into a notebook!):
+### Step 3: Get `wedderburn-gemm` onto the Colab Machine
+You can clone directly (`!git clone https://github.com/maxwoj/wedderburn-gemm.git`), or if working from an unpushed local branch, choose one of these two methods:
 
 - **Method 1 (Simplest — Zip Upload from your Mac, no GitHub token needed):**
   On your Mac terminal:
