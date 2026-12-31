@@ -19,6 +19,8 @@
 #include "octonion_plan.hpp"
 #include "radical_decomp.hpp"
 #include "spec_parser.hpp"
+#include "subbyte_v09_codegen.hpp"
+#include "wb_autotune.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -41,15 +43,17 @@ static void write_text(const fs::path& p, const std::string& content) {
 
 static void print_usage(const char* prog) {
   std::printf(
-      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--cuda] [--phase7] [--spec <file.wb> ...]\n"
+      "Usage: %s <out_dir> [--mvp | --all] [--with-radical] [--cuda] [--phase7] [--phase9] [--autotune-lock <json>] [--spec <file.wb> ...]\n"
       "Options:\n"
-      "  --mvp            Built-in division leaves only (C, H)\n"
-      "  --all            All 4 built-in semisimple algebras (C, H, Cl(3,0), R[D4]) [default if no --spec]\n"
-      "  --with-radical   Also compile built-in radical algebras (Dual, DH(SE3), 3D PGA Cl(3,0,1))\n"
-      "  --cuda           Also emit portable zero-dependency NVIDIA CUDA header (wedderburn_cuda.cuh)\n"
-      "  --phase7         Also include Spacetime Cl(3,1) + emit wedderburn_fused1d.metal, wedderburn_octonion.h, wedderburn_mps.h\n"
-      "  --spec <file>    Parse & auto-classify a custom .wb algebra spec (repeatable)\n"
-      "  --help           Show this message\n",
+      "  --mvp                 Built-in division leaves only (C, H)\n"
+      "  --all                 All 4 built-in semisimple algebras (C, H, Cl(3,0), R[D4]) [default if no --spec]\n"
+      "  --with-radical        Also compile built-in radical algebras (Dual, DH(SE3), 3D PGA Cl(3,0,1))\n"
+      "  --cuda                Also emit portable zero-dependency NVIDIA CUDA header (wedderburn_cuda.cuh)\n"
+      "  --phase7              Also include Spacetime Cl(3,1) + emit wedderburn_fused1d.metal, wedderburn_octonion.h, wedderburn_mps.h\n"
+      "  --phase9              Emit flat extern \"C\" wrapper (wedderburn_c_api.h) + default zero-spill schedule lockfile (wb_schedule_lock.json)\n"
+      "  --autotune-lock <f>   Load and validate a wb_autotune JSON lockfile and embed selected tile metadata into wedderburn_abi.h\n"
+      "  --spec <file>         Parse & auto-classify a custom .wb algebra spec (repeatable)\n"
+      "  --help                Show this message\n",
       prog);
 }
 
@@ -60,6 +64,8 @@ int main(int argc, char** argv) {
   bool with_radical = false;
   bool with_cuda = false;
   bool with_phase7 = false;
+  bool with_phase9 = false;
+  std::string autotune_lock_path;
   std::vector<std::string> spec_files;
 
   for (int i = 1; i < argc; ++i) {
@@ -70,7 +76,11 @@ int main(int argc, char** argv) {
     else if (a == "--with-radical") with_radical = true;
     else if (a == "--cuda") with_cuda = true;
     else if (a == "--phase7") with_phase7 = true;
-    else if (a == "--spec") {
+    else if (a == "--phase9") with_phase9 = true;
+    else if (a == "--autotune-lock") {
+      if (i + 1 >= argc) { std::fprintf(stderr, "Missing file after --autotune-lock\n"); return 1; }
+      autotune_lock_path = argv[++i];
+    } else if (a == "--spec") {
       if (i + 1 >= argc) { std::fprintf(stderr, "Missing file after --spec\n"); return 1; }
       spec_files.push_back(argv[++i]);
     } else if (!a.empty() && a[0] == '-') {
@@ -172,9 +182,46 @@ int main(int argc, char** argv) {
     }
   }
 
+  std::vector<wb::autotune::LockEntry> lock_entries;
+  if (!autotune_lock_path.empty()) {
+    std::ifstream ifs(autotune_lock_path, std::ios::binary);
+    if (!ifs) {
+      std::fprintf(stderr, "[wb_compile] Failed to open --autotune-lock file: %s\n", autotune_lock_path.c_str());
+      return 1;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    if (!wb::autotune::parse_lockfile_json(ss.str(), lock_entries)) {
+      std::fprintf(stderr, "[wb_compile] Invalid or spill-violating --autotune-lock JSON: %s\n", autotune_lock_path.c_str());
+      return 1;
+    }
+    std::printf("[wb_compile] Loaded %zu verified zero-spill schedules from %s\n",
+                lock_entries.size(), autotune_lock_path.c_str());
+  }
+
   fs::create_directories(out_dir);
 
   std::string abi_src = wb::emit_wedderburn_abi_h(targets) + wb::radical_codegen::emit_radical_abi_ext(rtargets);
+  if (!lock_entries.empty()) {
+    std::ostringstream lss;
+    lss << "\n#if !defined(__METAL_VERSION__)\n"
+        << "// Phase 9 (v0.9): Verified Zero-Spill Autotune Lock Metadata\n"
+        << "struct WbAutotuneLockEntry {\n"
+        << "  const char* arch; const char* alg; const char* prec;\n"
+        << "  uint32_t M, N, K, tile_m, tile_n, tile_k, smem_swizzle, in_reg_dequant, l1_k_blk, smem_bytes, est_regs;\n"
+        << "};\n"
+        << "static constexpr uint32_t WB_AUTOTUNE_LOCK_COUNT = " << lock_entries.size() << "U;\n"
+        << "static constexpr WbAutotuneLockEntry WB_AUTOTUNE_LOCK[" << lock_entries.size() << "] = {\n";
+    for (const auto& e : lock_entries) {
+      lss << "  {\"" << e.arch << "\", \"" << e.alg << "\", \"" << e.prec << "\", "
+          << e.M << "U, " << e.N << "U, " << e.K << "U, "
+          << e.knobs.tile_m << "U, " << e.knobs.tile_n << "U, " << e.knobs.tile_k << "U, "
+          << e.knobs.smem_swizzle << "U, " << e.knobs.in_reg_dequant << "U, " << e.knobs.l1_k_blk << "U, "
+          << e.smem_bytes << "U, " << e.est_regs << "U},\n";
+    }
+    lss << "};\n#endif\n";
+    abi_src += lss.str();
+  }
   std::string cpu_src = wb::emit_wedderburn_cpu_h(targets) + wb::radical_codegen::emit_radical_cpu_ext(rtargets);
   std::string metal_src = wb::emit_wedderburn_kernels_metal(targets);
   if (!rtargets.empty()) {
@@ -215,11 +262,21 @@ int main(int argc, char** argv) {
     write_text(fs::path(out_dir) / "wedderburn_mps.h",
                wb::fused1d::emit_standalone_mps_h());
   }
+  if (with_phase9) {
+    write_text(fs::path(out_dir) / "wedderburn_c_api.h",
+               wb::subbyte_v09::emit_standalone_c_api_h());
+    if (autotune_lock_path.empty()) {
+      auto sweep = wb::autotune::run_default_flagship_sweep();
+      write_text(fs::path(out_dir) / "wb_schedule_lock.json",
+                 wb::autotune::format_lockfile_json(sweep));
+    }
+  }
 
-  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s%s) -> %s/\n",
+  std::printf("[wb_compile] Emitted standalone bundle (%zu semisimple + %zu radical algebras%s%s%s) -> %s/\n",
               targets.size(), rtargets.size(),
               with_cuda ? " + CUDA" : "",
               with_phase7 ? " + Phase7(Fused1D/Oct/MPS)" : "",
+              with_phase9 ? " + Phase9(SubByte/C-ABI/Autotune)" : "",
               out_dir.c_str());
   return 0;
 }

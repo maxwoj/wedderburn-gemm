@@ -17,6 +17,7 @@
 #include "codegen.hpp"
 #include "polar_v08_codegen.hpp"
 #include "radical_decomp.hpp"
+#include "subbyte_v09_codegen.hpp"
 
 #include <cmath>
 #include <sstream>
@@ -788,7 +789,11 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "}\n"
       << "inline dim3 wb_cuda_grid_aol_scales(uint32_t G) {\n"
       << "  return dim3(G, 1U, 1U);\n"
+      << "}\n"
+      << "inline dim3 wb_cuda_grid_nvfp4(uint32_t M, uint32_t N, uint32_t planes) {\n"
+      << "  return wb_cuda_grid_fp32(M, N, planes);\n"
       << "}\n\n"
+      << subbyte_v09::emit_v09_cuda_nvfp4_runtime() << "\n"
 
       // Utility kernels: cast, axpby, sum_sq, generic RM<->SoA, Spinor C^2 bridges
       << "__global__ void wb_cuda_cast_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, uint32_t count) {\n"
@@ -971,6 +976,7 @@ inline std::string emit_wedderburn_cuda_cuh(
       detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_wmma_f16", true, d, true, false, sp.U, sp.W, sp.V);
       detail::emit_cu_minmul_bridges(out, s, d, t.minmul_plan);
       polar_v08::emit_polar_v08_cuda_leaf(out, s, d, sp);
+      subbyte_v09::emit_v09_cuda_nvfp4_leaf(out, s, d, sp);
     }
     detail::emit_cu_wb_pack_kernel(out, "wb_cuda_wbpack_" + s + "_f16", true, true, t.dec, false, false);
     detail::emit_cu_wb_pack_kernel(out, "wb_cuda_wbpack_" + s + "_f32", false, false, t.dec, false, false);

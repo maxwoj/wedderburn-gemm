@@ -1,29 +1,33 @@
 # `wedderburn-gemm` — Producer Status & CirnoMars Sync Dashboard
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
-> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.5`** superset)
-> **Last Updated:** `2026-12-31 00:08 CET`
+> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.9`** superset)
+> **Last Updated:** `2026-12-31 08:50 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 8 (`v0.8`) Complete on `main` (`Exp 013`) — Native Hermitian `HERK`/`HERSQ`, Fused `AOL_QuatH`/`AOL_C`, & Fused In-Register `Polar Express` (`Metal 4` & `CUDA`)!**
+- **Active Phase:** **Phase 9 (`v0.9`) Complete on `main` (`Exp 014`) — Sub-Byte Algebraic Decode (`NF4_G32`, `NF3_G16_U8`, `NVFP4_G16`), Zero-Spill Autotuner (`wb_autotune`), & Graph-Compiler C ABI Discipline!**
+  - **Phase 9 (`Exp 014`):** Clean-room ARM64 NEON `NF4_G32` (`0.5625 B/w`, `22.03×` vs Dense FP32 / `2.45×` vs Dense W8A8 at `15.19 MiB` on `D=3072` `QuatH`!) & `NF3_G16_U8` (`0.4375 B/w`, `14.47×` vs FP32 / `1.61×` vs W8A8 at `11.87 MiB`; `18 KiB` L1 embryo `250 ktok/s`) + Metal 4 in-register `NF4_G32` (`6/6` PASS `≤ 2.45e-04`, `0 B` dequant scratch) + Blackwell `sm_120a` `NVFP4_G16` (`E2M1` + `UE4M3`, guarded PTX `mxf4nvf4.m16n8k64` + bit-exact portable fallback `≤ 2.80e-07`, `26.88M QuatH` = `14.42 MiB`) + pure-C++20 `-fno-exceptions -fno-rtti` zero-spill 3D Pareto autotuner (`wb_autotune`, `0` spill violations across 6 targets) + pure C11-linkable `wedderburn_c_api.h` + structured `wb_diagnose_support(...)` + `tools/check_clean_release.sh` (`0` PII/path leaks).
   - **Phase 8 (`Exp 013`):** 1D upper-triangle Hermitian `HERK`/`HERSQ`/`polar_b` (`||A - A^*||_max == 0.0`, `~46%–48%` FLOP cut) + fused `AOL_QuatH`/`AOL_C` + 3-dispatch/iter in-register `Polar Express` (`8 → 3` dispatches/iter, zero `A2`/`Xn`/`cast16`/`axpby`) across both Apple Metal 4 (`232` functions) and portable CUDA/WMMA (`B200` prep). Cuts Apple M5 Pro `D = 3072` (`26.88M`) 8-slot `QuatH` `Opt` GPU time **`2.03×`** (`F-PE5`: `248.9 → 122.4 ms`) and **`2.36×`** (`AOL+PE4`: `231.4 → 98.1 ms`, `2.54×` vs `v0.7 PE5`), with `AOL+PE4` M4 FP16 `relL2 = 1.43e-03..2.98e-03`!
   - **Phase 7 (`Exp 012`):** Stage 1C Cayley–Dickson **Octonions $\mathbb{O}$ (`R=32/64`, `-50%`, exact `tensor_err=0`, fail-closed `C4-POLAR`)** + **Spacetime $\mathrm{Cl}(3,1) \cong M_4(\mathbb{R})$ (`49.3 Eff TF/s` FP16, `16×` wt cut)** + **24 single-dispatch tile-fused Metal kernels (`0 B` scratch, `1` dispatch)** + optional **`src/wedderburn_mps.h`** (`51.0 TF/s` `R[D4]`, `49.3 TF/s` `Cl(3,1)`, `19.3 TF/s` `O`). On real 30-epoch `Cl(3,1)` Adam training (`D=256`), **`M4 Packed` runs in `0.507 s` FP16 (`4.15×` vs `MPS Bilin-64`) / `0.955 s` FP32 (`3.14×`)** and **`1D Tile-Fused` eliminates `100%` of scratch (`0.0 MB`) and cuts CPU dispatch overhead `61×` (`1.53 s → 0.025 s`)**.
   - **Phase 6B (`Exp 011`):** Gauss `3M` Spinor (`1.14×` faster `Spinor_D1824` `K=4` `F+B` via ZERO-`Q_hat` `32×64` `Hyb3M`, Higham `4.08e-04` safe) + `128-bit` `float4` Metal 4 epilogues & `uint4` (`LDG.E.128`) CUDA WMMA loads (`8×` fewer LDGs) + Butterfly CSE (`R[D4]` `56 → 38` terms, `1.47×` fewer ops) + single-stream single-GCD **ARM64 NEON `INT8` `SDOT` `M=1` decode** beating Dense across ALL algebras on `D=2688` 8-proj L2-residency (**`Spinor` `2.00×`**, **`QuatH` `2.28×`**, **`Cl(3,0)` `2.34×`**, **`R[D4]` `3.29×` / `817.9 Eff GF/s` single-proj!**).
   - **Phase 6A (`Exp 010`):** `50/50` CPU/CUDA-mock + `13/13` Metal 4 torture gates + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` suites PASS (`0` warnings, `0` failures); fixed universal $O(d)$-invariant `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`).
   - **Phase 5B (`Exp 009`):** Production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) verified `18/18 PASS` on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
 - **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main`):**
-  - **`exports/cirnomars_v0.8/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.7`, adding native upper-triangle Hermitian `HERK`/`HERSQ`, fused `AOL_QuatH`/`AOL_C`, fused 3-dispatch/iter in-register `Polar Express` [`2.03×–2.54×` faster `D=3072` `Opt`], and matching portable CUDA/WMMA `v0.8` kernels — [MANIFEST.md](./exports/cirnomars_v0.8/MANIFEST.md)):*
-    - `wedderburn_abi.h` — SHA-256 `dcccb53aa3b818f0d110417ddbc2321d653d4b846470ca1283e29e3948d981e7`
-    - `wedderburn_cpu.h` — SHA-256 `9e4c79ea33b8c06869c321e174367ab9d1b98567f1a355b606e35c7872c476ea`
-    - `wedderburn_kernels.metal` — SHA-256 `1f57ca14c9e81de5661eab2716495caec29465d41d7547da7d7d03c100533c6e`
+  - **`exports/cirnomars_v0.9/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.8`, adding ARM64 NEON `NF4_G32` & `NF3_G16_U8`, Metal 4 in-register `NF4_G32`, Blackwell `sm_120a` `NVFP4_G16`, pure C11 `wedderburn_c_api.h`, `-fno-exceptions -fno-rtti` verification, structured `wb_diagnose_support`, and deterministic `wb_schedule_lock.json` — [MANIFEST.md](./exports/cirnomars_v0.9/MANIFEST.md)):*
+    - `wedderburn_abi.h` — SHA-256 `282a893f94ed54d02ea77a54855f2b2146501a438ef076f61a6295db46e1ea6b`
+    - `wedderburn_c_api.h` — SHA-256 `a752286072e974982ad671262ec578e1b54bbf5aed890162a241b6f06a1a26cb`
+    - `wedderburn_cpu.h` — SHA-256 `b80c042e32c808c970b60c0e6c853291c2a56122a3df4ce136925a302b75d901`
+    - `wedderburn_kernels.metal` — SHA-256 `61471a7b2820c224d97418bf5b568eb2e33c7f46eba0699aae6e3e7d13a00b3d`
     - `wedderburn_fused1d.metal` — SHA-256 `53f802b295d727697ca02acc539c2183f0122603162e69a96fe8b45e4f434d0e`
     - `wedderburn_octonion.h` — SHA-256 `1a62c9d03cc3a8cba095bc57b1bd5417c4e6e0ea8a65465ba9b7f948fae813b0`
     - `wedderburn_mps.h` — SHA-256 `977e2b1b6c8340d8fea093217734138552287f0bff2eecad1e98710fa3ef00c1`
-    - `wedderburn_cuda.cuh` — SHA-256 `c42a0b747d81dbf5326206648273269fa81ef026353805954c951f7c8a679caa`
+    - `wedderburn_cuda.cuh` — SHA-256 `3855cbdc39a074a0ee2a0277d36b6af24fc5caecffca1e1d2029161bd9d872c2`
     - `wedderburn_cuda_cublas.cuh` — SHA-256 `53858307958c6b77c5e72c384262e8ed5c7af57d39bb8b15a8883bd48b4e2d17`
+    - `wb_schedule_lock.json` — SHA-256 `d7ce7064d35ea8be6509903b0c510c7f79a90bfa28f7a86cea1c3e9b086c2d1c`
+  - **`exports/cirnomars_v0.8/`** *(locked Phase 8 unified bundle — [MANIFEST.md](./exports/cirnomars_v0.8/MANIFEST.md))*
   - **`exports/cirnomars_v0.7/`** *(locked Phase 7 unified bundle — [MANIFEST.md](./exports/cirnomars_v0.7/MANIFEST.md))*
   - **`exports/cirnomars_v0.6/`** *(locked Phase 6B unified bundle — [MANIFEST.md](./exports/cirnomars_v0.6/MANIFEST.md))*
   - **`exports/cirnomars_v0.5_cuda/`** *(locked Phase 5B CUDA bundle — [MANIFEST.md](./exports/cirnomars_v0.5_cuda/MANIFEST.md))*
@@ -56,6 +60,7 @@
 | **`Phase 6B`** | Gauss `3M` Spinor/`Cl(3,0)`, `128-bit` Epilogues & WMMA `uint4`, NEON `INT8` `SDOT` `M=1` GEMV, Butterfly CSE | **`[PROVEN]`** | [Exp 011](./research/experiments/011-phase6b-3m-spinor-vec128-neon-sdot.md): `11/11` Metal 4/NEON + `18/18` CUDA mock + `4/4` sanitizers PASS; `Spinor_D1824` `Hyb3M` **`1.14×`** vs `4M`, `R[D4]` CSE `56→38` terms, 8-proj `D=2688` `M=1` `W8A8` `SDOT` beats Dense **`2.00×–3.29×`** (up to `817.9 Eff GF/s`!) |
 | **`Phase 7`** | 1-Dispatch Tile-Fused Metal (`0 B` Scratch), Stage 1C Octonions (`R=32/64`), Spacetime `Cl(3,1)`, `wedderburn_mps.h`, 30-Epoch Training Audit | **`[PROVEN]`** | [Exp 012](./research/experiments/012-phase7-fused1d-octonion-mps.md): `24/24` 1D-fused + `6/6` MPS-Factored + FP64 + `test-sanitizers` PASS; `1024^3` hits **`51.0 TF/s`** (`R[D4]`) & **`49.3 TF/s`** (`Cl(3,1)`); 30-epoch `Cl(3,1)` training **`0.507 s`** (`M4 Packed`, `4.15×`) & **`0.0 MB` scratch / `0.025 s` CPU dispatch** (`1D Tile-Fused`, `R²=0.9838` FP32 parity) |
 | **`Phase 8` (`v0.8`)** | Native Hermitian `HERK`/`HERSQ`, Fused `AOL_QuatH`/`AOL_C`, Fused In-Register `Polar Express` (`Metal 4` & `CUDA`) | **`[PROVEN]` (M5/Mock) / `[HYPOTHESIS]` (`B200`)** | [Exp 013](./research/experiments/013-phase8-v08-herk-aol-polar-express.md): `||A-A^*||_max == 0.0`, `10/10` Metal 4 + `6/6` CUDA/WMMA `-Werror` + `5/5` sanitizers PASS; `D=3072` 8-slot `Opt` **`2.03×`** (`F-PE5`: `248.9→122.4 ms`) & **`2.36×`** (`AOL+PE4`: `231.4→98.1 ms`, `relL2 = 1.43e-3..2.98e-3`); exported [v0.8](./exports/cirnomars_v0.8/MANIFEST.md) |
+| **`Phase 9` (`v0.9`)** | Sub-Byte Algebraic Decode (`NF4_G32`, `NF3_G16_U8`, `NVFP4_G16`), Zero-Spill Autotuner (`wb_autotune`), Pure C11 `-fno-exceptions -fno-rtti` ABI & PII Gate | **`[PROVEN]` (M5/Mock) / `[HYPOTHESIS]` (`B200`)** | [Exp 014](./research/experiments/014-phase9-v09-subbyte-autotune-abi.md): `D=3072` `QuatH NF4_G32` (`15.19 MiB`) **`22.03×`** vs FP32 / **`2.45×`** vs W8A8 (`337.3 Eff GF/s`), `NF3_G16_U8` (`11.87 MiB`) **`14.47×`** / **`1.61×`**, `18 KiB` embryo `250 ktok/s`; Metal 4 `NF4_G32` `6/6` PASS `≤ 2.45e-4`; CUDA `NVFP4_G16` `5/5` PASS `≤ 2.80e-7` (`14.42 MiB` `26.88M` L2); `wb_autotune` `0` spills; C11 + `11/11` reg + `8/8` san + `check_clean_release` PASS; exported [v0.9](./exports/cirnomars_v0.9/MANIFEST.md) |
 
 ---
 

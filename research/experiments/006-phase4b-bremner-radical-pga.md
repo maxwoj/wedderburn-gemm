@@ -5,7 +5,7 @@
 - **Provenance:** **`[THIRD-PARTY -> ADAPTED: wedderburn-gemm]`**
   - Radical extraction via trace-form kernel $\mathrm{Rad}(\mathcal{A}) = \ker(G)$ where $G_{ij} = \mathrm{Tr}(L_i L_j)$ follows **Dickson–Cartan** & **Bremner (`arXiv:1008.2006`, *How to compute the Wedderburn decomposition of a finite-dimensional associative algebra*, 2011)** — adapted here to **zero-dependency FP64 orthogonal Jacobi eigendecomposition** (`jacobi_symmetric_eigen`) feeding directly into our **Maehara–Murota (2010/2011)** orthogonal semisimple decomposer.
   - **`[OUR IDEA: wedderburn-gemm]`:** Exact **polar-orthogonalized free-module generator solver** $u_{\text{orth}} = u_0 \cdot (J_{u_0}^\top J_{u_0})^{-1/2}(1_{\mathcal{S}})$ yielding an exact orthogonal isomorphism $J \in O(s)$ ($\kappa_2(J) = 1.0$) and orthogonal skew automorphism $\tau \in O(s)$ (automatically discovering grade involution on 3D PGA $\mathrm{Cl}(3,0,1)$ and inner automorphisms on blind $O(d)$-scrambled bases without hand-coding), plus 3-term Metal 4 GPU codegen (`fwd`, `bwd_dA`, `bwd_dB`) reusing existing $\mathbb{R}/\mathbb{C}/\mathbb{H}/M_2(\mathbb{C})$ leaf kernels.
-- **Branch / Worktree:** `phase4b-radical` (`wedderburn-gemm-v03`, isolated from `main` commit `d148feb`)
+- **Branch / Worktree:** `phase4b-radical` (isolated worktree from `main` commit `d148feb`)
 - **Command:** `make test-phase0 test-scrambled-gpu test-phase3 test-phase4 test-phase4b`
 
 ---

@@ -35,9 +35,9 @@ Because `wedderburn-gemm` is a **private repository**, choose **one** of these t
   On your Mac terminal:
   ```bash
   cd ~/Projects/CirnoBrain/wedderburn-gemm
-  git archive -o /tmp/wedderburn-gemm.zip HEAD
+  git archive -o build/wedderburn-gemm.zip HEAD
   ```
-  In Colab, open the **Files** sidebar (folder icon on the left), upload `/tmp/wedderburn-gemm.zip`, then run in Cell 2:
+  In Colab, open the **Files** sidebar (folder icon on the left), upload `build/wedderburn-gemm.zip`, then run in Cell 2:
   ```bash
   !mkdir -p wedderburn-gemm && unzip -q /content/wedderburn-gemm.zip -d wedderburn-gemm
   ```
@@ -105,8 +105,8 @@ From your Mac (or Cloud Shell):
 ```bash
 # Archive & copy wedderburn-gemm cleanly via gcloud scp (no GitHub credentials stored on VM!)
 cd ~/Projects/CirnoBrain/wedderburn-gemm
-git archive -o /tmp/wedderburn-gemm.zip HEAD
-gcloud compute scp /tmp/wedderburn-gemm.zip "$VM_NAME":~ --zone="$ZONE"
+git archive -o build/wedderburn-gemm.zip HEAD
+gcloud compute scp build/wedderburn-gemm.zip "$VM_NAME":~ --zone="$ZONE"
 
 # SSH in
 gcloud compute ssh "$VM_NAME" --zone="$ZONE"

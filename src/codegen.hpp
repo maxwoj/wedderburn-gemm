@@ -15,6 +15,7 @@
 #include "bilinear_plan.hpp"
 #include "maehara_murota.hpp"
 #include "polar_v08_codegen.hpp"
+#include "subbyte_v09_codegen.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1137,10 +1138,10 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
   out << "#pragma once\n"
       << "// ============================================================================\n"
       << "// wedderburn-gemm — Generated Shared C++20 / MSL ABI (AUTO-GENERATED)\n"
-      << "// Contract Version: v0.8 (v0.7 + Native Hermitian HERK/HERSQ + Fused AOL_QuatH/AOL_C + Fused In-Register Polar Express)\n"
+      << "// Contract Version: v0.9 (v0.8 + Sub-Byte NF4/NF3/NVFP4 + Zero-Spill Autotune + Flat C ABI + Diagnostics)\n"
       << "// Memory Layout (C3): Component-Major SoA Planes [n][R * C]\n"
       << "// ============================================================================\n\n"
-      << "#define WB_CONTRACT_VERSION \"v0.8\"\n"
+      << "#define WB_CONTRACT_VERSION \"v0.9\"\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
       << "#define WB_M4_FUSED_BM 32\n"
@@ -1177,7 +1178,9 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "  float    eps_ns;\n"
       << "};\n"
       << polar_v08::emit_polar_v08_abi_structs() << "\n"
+      << subbyte_v09::emit_v09_abi_gemm_struct() << "\n"
       << "#if !defined(__METAL_VERSION__)\n"
+      << subbyte_v09::emit_v09_abi_diag_structs() << "\n"
       << "inline uint32_t wb_ceil_div(uint32_t a, uint32_t b) { return (a + b - 1U) / b; }\n\n"
       << "// Compiler-generated Wedderburn block-schedule descriptors for generic host dispatch\n"
       << "enum class WbDivType : uint8_t { R = 1, C = 2, H = 4 };\n"
@@ -1291,6 +1294,7 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "  return wb_dispatch_m4(M, N, alg.minmul_rank);\n"
       << "}\n"
       << polar_v08::emit_polar_v08_abi_host_helpers() << "\n"
+      << subbyte_v09::emit_v09_abi_host_helpers() << "\n"
       << "inline WbDispatchSpec wb_dispatch_rm_minmul(uint32_t cols_a, uint32_t rows) {\n"
       << "  return wb_dispatch_2d(wb_ceil_div(cols_a, 4U), rows);\n"
       << "}\n"
@@ -2406,6 +2410,14 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
 
   out << "}  // namespace wb_cpu\n"
       << polar_v08::emit_polar_v08_cpu_ref();
+  {
+    int cl30_idx = -1, d4_idx = -1;
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+      if (targets[idx].slug == "cl30") cl30_idx = int(idx);
+      else if (targets[idx].slug == "d4") d4_idx = int(idx);
+    }
+    out << subbyte_v09::emit_v09_cpu_subbyte(cl30_idx, d4_idx);
+  }
   return out.str();
 }
 
@@ -2462,6 +2474,7 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
       << "  float    eps_ns;\n"
       << "};\n"
       << polar_v08::emit_polar_v08_abi_structs() << "\n"
+      << subbyte_v09::emit_v09_abi_gemm_struct() << "\n"
       << "kernel void wb_cast_f32_to_f16(device const float* src [[buffer(0)]],\n"
       << "                               device half* dst [[buffer(1)]],\n"
       << "                               constant uint32_t& count [[buffer(2)]],\n"
@@ -2894,6 +2907,8 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
 
       // Phase 8 (v0.8): Native Hermitian HERK/HERSQ, Fused AOL_QuatH/AOL_C, & Fused In-Register Polar Express
       polar_v08::emit_polar_v08_metal_leaf(out, s, d, sp);
+      // Phase 9 (v0.9): Metal 4 In-Register NF4_G32 Tile-Unpack Algebraic GEMM (0 B dequant buffer)
+      subbyte_v09::emit_v09_metal_nf4_leaf(out, s, d, sp);
     }
     // Emit uniform single-pass Wedderburn pack/unpack, Row-Major & AoS-Interleaved spinor bridges,
     // f32->f16 single-pass pack, and C4-POLAR Phi-pack/unpack for EVERY algebra!
