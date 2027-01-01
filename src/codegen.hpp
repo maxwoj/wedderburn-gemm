@@ -15,6 +15,7 @@
 #include "bilinear_plan.hpp"
 #include "maehara_murota.hpp"
 #include "polar_v08_codegen.hpp"
+#include "gram_ns_v012_codegen.hpp"
 #include "subbyte_v09_codegen.hpp"
 #include "v011_ext_codegen.hpp"
 
@@ -1142,7 +1143,7 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "// Contract Version: v0.11 (v0.9/v0.10 + In-Pack QAT + NEON NF4 Merge + Soft Musec HERK + CUDA BF16)\n"
       << "// Memory Layout (C3): Component-Major SoA Planes [n][R * C]\n"
       << "// ============================================================================\n\n"
-      << "#define WB_CONTRACT_VERSION \"v0.11\"\n"
+      << "#define WB_CONTRACT_VERSION \"v0.12\"\n"
       << "#define WB_M4_BM 64\n"
       << "#define WB_M4_BN 64\n"
       << "#define WB_M4_FUSED_BM 32\n"
@@ -1296,6 +1297,7 @@ inline std::string emit_wedderburn_abi_h(const std::vector<CodegenTarget>& targe
       << "  return wb_dispatch_m4(M, N, alg.minmul_rank);\n"
       << "}\n"
       << polar_v08::emit_polar_v08_abi_host_helpers() << "\n"
+      << gram_ns_v12::emit_v12_abi_host_helpers() << "\n"
       << subbyte_v09::emit_v09_abi_host_helpers() << "\n"
       << v011_ext::emit_v11_abi_host_helpers() << "\n"
       << "inline WbDispatchSpec wb_dispatch_rm_minmul(uint32_t cols_a, uint32_t rows) {\n"
@@ -2412,7 +2414,8 @@ inline std::string emit_wedderburn_cpu_h(const std::vector<CodegenTarget>& targe
   }
 
   out << "}  // namespace wb_cpu\n"
-      << polar_v08::emit_polar_v08_cpu_ref();
+      << polar_v08::emit_polar_v08_cpu_ref()
+      << gram_ns_v12::emit_v12_cpu_ref();
   {
     int cl30_idx = -1, d4_idx = -1;
     for (size_t idx = 0; idx < targets.size(); ++idx) {
@@ -2912,6 +2915,8 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
 
       // Phase 8 (v0.8): Native Hermitian HERK/HERSQ, Fused AOL_QuatH/AOL_C, & Fused In-Register Polar Express
       polar_v08::emit_polar_v08_metal_leaf(out, s, d, sp);
+      // Phase 12 (v0.12): Gram Newton-Schulz upper-triangle sym_mm_add + add_eye (d in {2, 4})
+      gram_ns_v12::emit_gram_ns_v12_metal_leaf(out, s, d, sp);
       // Phase 9 (v0.9): Metal 4 In-Register NF4_G32 Tile-Unpack Algebraic GEMM (0 B dequant buffer)
       subbyte_v09::emit_v09_metal_nf4_leaf(out, s, d, sp);
       // Phase 11 (v0.11): In-Pack NF4_G32 & NF3_G16 STE Fake-Quant QAT in QuatH 8M Weight Pack
@@ -3012,6 +3017,13 @@ inline std::string emit_wedderburn_kernels_metal(const std::vector<CodegenTarget
         emit_3m_c_unpack("wb_wbunpack_3m_UV_" + s + "_f32", true);
       }
     }
+  }
+
+  // Phase 12 (v0.12): Real Dense (d=1, slug "r") SYRK Upper-Triangle Halving + Fused mm_add + Gram Newton-Schulz
+  {
+    const BilinearPlan r_plan = gram_ns_v12::make_real_scalar_plan();
+    polar_v08::emit_polar_v08_metal_leaf(out, "r", 1, r_plan);
+    gram_ns_v12::emit_gram_ns_v12_metal_leaf(out, "r", 1, r_plan);
   }
 
   return out.str();

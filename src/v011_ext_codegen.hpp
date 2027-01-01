@@ -531,7 +531,9 @@ inline void wb_herk_div_fp64(int d, const double* X, double* A,
   const size_t pl = size_t(Ka) * size_t(Na);
   const size_t plA = size_t(G) * size_t(G);
   auto mul_elem = [&](const double* a, const double* b, double* out) {
-    if (d == 2) {
+    if (d == 1) {
+      out[0] = a[0] * b[0];
+    } else if (d == 2) {
       out[0] = a[0] * b[0] - a[1] * b[1];
       out[1] = a[0] * b[1] + a[1] * b[0];
     } else {
@@ -546,7 +548,7 @@ inline void wb_herk_div_fp64(int d, const double* X, double* A,
       double acc[4] = {0, 0, 0, 0};
       const uint32_t K = wide ? Na : Ka;
       for (uint32_t k = 0; k < K; ++k) {
-        double xa[4], xb[4], pr[4];
+        double xa[4] = {0, 0, 0, 0}, xb[4] = {0, 0, 0, 0}, pr[4] = {0, 0, 0, 0};
         const size_t pi = wide ? (size_t(i) * Na + k) : (size_t(k) * Na + i);
         const size_t pj = wide ? (size_t(j) * Na + k) : (size_t(k) * Na + j);
         for (int p = 0; p < d; ++p) {
@@ -602,7 +604,9 @@ inline void wb_soft_musec_div_fp64(int d, const double* M, double* H_out,
   for (uint32_t i = 0; i < G; ++i) Z[size_t(i) * G + i] = d_tilde;
 
   auto mul_elem = [&](const double* a, const double* b, double* out) {
-    if (d == 2) {
+    if (d == 1) {
+      out[0] = a[0] * b[0];
+    } else if (d == 2) {
       out[0] = a[0] * b[0] - a[1] * b[1];
       out[1] = a[0] * b[1] + a[1] * b[0];
     } else {
@@ -618,11 +622,11 @@ inline void wb_soft_musec_div_fp64(int d, const double* M, double* H_out,
     std::fill(R.begin(), R.end(), 0.0);
     for (uint32_t i = 0; i < m; ++i) {
       for (uint32_t l = 0; l < k; ++l) {
-        double a[4];
+        double a[4] = {0, 0, 0, 0};
         const size_t pp = size_t(i) * k + l;
         for (int p = 0; p < d; ++p) a[p] = P[size_t(p) * plP + pp];
         for (uint32_t j = 0; j < n; ++j) {
-          double b[4], pr[4];
+          double b[4] = {0, 0, 0, 0}, pr[4] = {0, 0, 0, 0};
           const size_t pq = size_t(l) * n + j, po = size_t(i) * n + j;
           for (int p = 0; p < d; ++p) b[p] = Q[size_t(p) * plQ + pq];
           mul_elem(a, b, pr);

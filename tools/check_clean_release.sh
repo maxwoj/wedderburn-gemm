@@ -102,6 +102,7 @@ verify_manifest() {
 
 verify_manifest "exports/cirnomars_v0.9"
 verify_manifest "exports/cirnomars_v0.11"
+verify_manifest "exports/cirnomars_v0.12"
 
 if [ "$FAIL" -ne 0 ]; then
   echo "=== CLEAN-RELEASE GATE FAILED ==="

@@ -1,7 +1,7 @@
 # wedderburn-gemm
 
 > **License:** [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)
-> **Release:** `v0.11` — Locked drop-in bundle at [`exports/cirnomars_v0.11/`](./exports/cirnomars_v0.11/MANIFEST.md)
+> **Release:** `v0.12` — Locked drop-in bundle at [`exports/cirnomars_v0.12/`](./exports/cirnomars_v0.12/MANIFEST.md)
 > **Origin:** `[OUR IDEA: wedderburn-gemm]` — 100% clean-room, zero-dependency C++20 algebraic GEMM compiler grounded in verified mathematical literature ([research/CREDITS.md](./research/CREDITS.md)) and inspired by `@ElliotHaisee`'s Apple Metal algebraic benchmarks and `@cirnosad`'s abstract-algebraic AI architecture.
 > **Discipline:** Strict epistemic status tags (`[PROVEN]` / `[HYPOTHESIS]` / `[SPECULATIVE]` / `[QUARANTINED]`), provenance attribution, spec-traced verification, and mandatory 5-class Hostile Reviews ([AGENTS.md](./AGENTS.md)).
 
@@ -13,8 +13,8 @@
 
 - **FP64 CPU Golden Oracle** (exact reference & 4th-order Richardson centered finite-difference gradcheck)
 - **Multi-Core ARM64 NEON** (`FP32`, single-stream **`W8A8 SDOT`**, sub-byte **`NF4_G32`** & **`NF3_G16_U8`** with `0 B` dequant buffers, and **`v0.11`** zero-allocation L1-tiled **`NF4_G32` `QuatH` multi-core merge** in `3.24–3.71 ms` for `13.50 MiB`)
-- **Apple Metal 3 & Metal 4** (`FP32`, `simdgroup_matrix FP16→FP32`, Metal 4 `mpp::tensor_ops`, `Hyb8M`/`Hyb3M` Direct-RM epilogue fusion, 1-dispatch `0 B`-scratch tile-fused kernels, in-register **`NF4_G32`** tile unpack, **`v0.11`** in-pack **`NF4_G32`/`NF3_G16` STE QAT**, native upper-triangle **`HERK(+diag_shift)`/`HERSQ`** + fused **`AOL` + `Polar Express` (`F-PE5`/`AOL+PE4`)**, and optional **`wedderburn_mps.h`**)
-- **Portable NVIDIA CUDA / WMMA (`sm_70`–`sm_120a`)** (`wedderburn_cuda.cuh` + optional `wedderburn_cuda_cublas.cuh`, including **`v0.11`** native **`BF16` WMMA** `QuatH 8M`/`HERK(+diag_shift)`/`Polar Express`/QAT pack with `> 65,504` overflow immunity and Blackwell `sm_120a` **`NVFP4_G16`** PTX with bit-exact portable C++ fallback — host-mock `[PROVEN]`, real NVIDIA silicon `[HYPOTHESIS]`)
+- **Apple Metal 3 & Metal 4** (`FP32`, `simdgroup_matrix FP16→FP32`, Metal 4 `mpp::tensor_ops`, `Hyb8M`/`Hyb3M` Direct-RM epilogue fusion, 1-dispatch `0 B`-scratch tile-fused kernels, in-register **`NF4_G32`** tile unpack, in-pack **`NF4_G32`/`NF3_G16` STE QAT**, **`v0.12`** real **`SYRK`** + **`HERK(+diag_shift)`** + **`Gram Newton–Schulz` (`reset=[2]`, AOL $R_0$ reuse, `s=1.05`)** + **`Nakatsukasa–Higham (2012)`** stability gate, and optional **`wedderburn_mps.h`**)
+- **Portable NVIDIA CUDA / WMMA (`sm_70`–`sm_120a`)** (`wedderburn_cuda.cuh` + optional `wedderburn_cuda_cublas.cuh`, including native **`BF16` WMMA**, **`v0.12`** **`SYRK` + `Gram Newton–Schulz` (`d ∈ {1,2,4}`)**, `HERK(+diag_shift)`/QAT pack, and Blackwell `sm_120a` **`NVFP4_G16`** PTX with bit-exact portable C++ fallback — host-mock `[PROVEN]`, real NVIDIA silicon `[HYPOTHESIS]`)
 - **Formal Verification & Abelian Fast-Path (`v0.10`):** Constructive **Lean `v4.34.1`** kernel certificates (`formal/lean4/`, `tools/verify_lean_certs.sh`: `8/8` theorems certifying `Gauss 3M`, `Howell–Lafon 8M`, `Cayley–Dickson Octonion 32M`, Octonion non-associativity & alternativity, and universal BCS cyclic-transpose adjoints with `0` `sorryAx` and `0` `Classical.choice`, drift-locked to C++ tables) + automatic bounded-coefficient ($\kappa_2 = 1$, $|c| \le 1$) $O(d \log d)$ abelian butterfly pass (`FWHT`, `Radix-2`, `Good–Thomas CRT` up to `d=256`).
 - **Downstream Graph-Compiler ABI (`v0.9`):** Strictly `-fno-exceptions -fno-rtti` C++20 headers, pure C11-linkable flat `extern "C"` wrapper (`wedderburn_c_api.h`), structured `wb_diagnose_support(...)`, and a zero-spill 3D Pareto schedule autotuner (`wb_autotune`).
 
@@ -43,10 +43,10 @@ Plus **arbitrary user-defined `.wb` algebra specs** (e.g., `examples/split_compl
 Zero external dependencies (pure C++20 + macOS Apple Metal / Accelerate frameworks):
 
 ```bash
-# 1. Run all 13 cross-phase verification suites (Phases 0..11 + Lean 4 kernel gate + clean-release hygiene gate)
+# 1. Run all 14 cross-phase verification suites (Phases 0..12 + Lean 4 kernel gate + clean-release hygiene gate)
 make test
 
-# 2. Run strict sanitizer suite (11 binaries: UBSan + BoundsSan + libc++-debug + MallocGuardEdges/MallocScribble)
+# 2. Run strict sanitizer suite (12 binaries: UBSan + BoundsSan + libc++-debug + MallocGuardEdges/MallocScribble)
 make test-sanitizers
 
 # 2b. Independently run the Lean v4.34.1 formal certificate & constructive axiom audit
@@ -91,13 +91,13 @@ clifford 2 0 1
 ## Repository Map
 
 - [LICENSE](./LICENSE) — `MIT + NO CLAUDE License (MITNC-1.0)`.
-- [STATUS.md](./STATUS.md) — Live producer dashboard, contract matrix (`v0.1`–`v0.11`), and SHA-256 export registry.
+- [STATUS.md](./STATUS.md) — Live producer dashboard, contract matrix (`v0.1`–`v0.12`), and SHA-256 export registry.
 - [OVERVIEW.md](./OVERVIEW.md) — Detailed compiler pipeline architecture and consumer integration contract.
-- [ROADMAP.md](./ROADMAP.md) — Falsifiable phased roadmap (Phases 0–11).
+- [ROADMAP.md](./ROADMAP.md) — Falsifiable phased roadmap (Phases 0–12).
 - [ORGANIZATION.md](./ORGANIZATION.md) — Directory layout and engineering conventions.
 - [AGENTS.md](./AGENTS.md) — Epistemic hygiene, provenance discipline, verification gates, and 5-class Hostile Review rules.
-- [exports/cirnomars_v0.11/MANIFEST.md](./exports/cirnomars_v0.11/MANIFEST.md) — Latest locked standalone drop-in bundle (`v0.11`) with verified SHA-256 checksums and M5 Pro benchmarks.
-- [research/README.md](./research/README.md) — Complete index of specifications (`research/specs/`) and experiment logs (`Exp 001`–`Exp 016`).
+- [exports/cirnomars_v0.12/MANIFEST.md](./exports/cirnomars_v0.12/MANIFEST.md) — Latest locked standalone drop-in bundle (`v0.12`) with verified SHA-256 checksums and M5 Pro benchmarks.
+- [research/README.md](./research/README.md) — Complete index of specifications (`research/specs/`) and experiment logs (`Exp 001`–`Exp 017`).
 - [research/CREDITS.md](./research/CREDITS.md) — Canonical provenance & mathematical literature registry.
 - [docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md](./docs/CLOUD_NVIDIA_GOOGLE_GUIDE.md) — Runbook for cloud NVIDIA CUDA/cuBLAS benchmarking (`./tools/run_cuda_bench.sh`).
 - [tools/verify_lean_certs.sh](./tools/verify_lean_certs.sh) — 3-layer Lean `v4.34.1` kernel & constructive axiom audit for [formal/lean4/](./formal/lean4/WedderburnCerts.lean).

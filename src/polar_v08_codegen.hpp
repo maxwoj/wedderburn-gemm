@@ -85,9 +85,20 @@ struct WbPolarTriple {
   double a, b, c;
 };
 
-// polar_mode: 0 = Jordan fixed (3.4445, -4.7750, 2.0315); 1 = Polar Express (l=1e-3, tail-aligned for T<5)
+// polar_mode:
+//   0 = Jordan fixed (3.4445, -4.7750, 2.0315)
+//   1 = Polar Express (v0.8..v0.11: l=1e-3, tail-aligned for T<5, s=1.01 on it < T-1)
+//   2 = Polar Express FP16-safe (v0.12 Dao-AILab MIT: s=1.05 on ALL iters -> (a/s, b/s^3, c/s^5))
+//   3 = YouJiacheng 5-step Muon coefficients
 inline WbPolarTriple wb_get_polar_triple(int polar_mode, int it, int total_iters, bool apply_safety = true) {
   static constexpr WbPolarTriple kJordan = {3.4445, -4.7750, 2.0315};
+  static constexpr WbPolarTriple kYou[5] = {
+      {4.0848, -6.8946, 2.9270},
+      {3.9505, -6.3029, 2.6377},
+      {3.7418, -5.5913, 2.3037},
+      {2.8769, -3.1427, 1.2046},
+      {2.8366, -3.0525, 1.2012},
+  };
   static constexpr WbPolarTriple kPE[7] = {
       {8.28721201814563,   -23.595886519098837, 17.300387312530933},
       {4.107059111542203,   -2.9478499167379106, 0.5448431082926601},
@@ -98,11 +109,26 @@ inline WbPolarTriple wb_get_polar_triple(int polar_mode, int it, int total_iters
       {1.875,               -1.25,               0.375},
   };
   if (polar_mode <= 0) return kJordan;
+  if (polar_mode == 3) {
+    const int idx = (it < 0) ? 0 : (it > 4 ? 4 : it);
+    return kYou[idx];
+  }
   const int start = (total_iters < 5) ? (5 - total_iters) : 0;
   int idx = start + it;
   if (idx < 0) idx = 0;
   if (idx > 6) idx = 6;
   WbPolarTriple t = kPE[idx];
+  if (polar_mode == 2) {
+    if (apply_safety) {
+      constexpr double s1 = 1.05;
+      constexpr double s3 = s1 * s1 * s1;
+      constexpr double s5 = s3 * s1 * s1;
+      t.a /= s1;
+      t.b /= s3;
+      t.c /= s5;
+    }
+    return t;
+  }
   if (apply_safety && it < total_iters - 1) {
     constexpr double s1 = 1.01;
     constexpr double s3 = s1 * s1 * s1;
@@ -171,7 +197,9 @@ inline void wb_polar_iter_div_fp64(int d, const double* M, double* U, uint32_t K
                       B(size_t(d) * plA, 0.0), Xn(size_t(d) * pl, 0.0);
 
   auto mul_elem = [&](const double* a, const double* b, double* out) {
-    if (d == 2) {
+    if (d == 1) {
+      out[0] = a[0] * b[0];
+    } else if (d == 2) {
       out[0] = a[0] * b[0] - a[1] * b[1];
       out[1] = a[0] * b[1] + a[1] * b[0];
     } else {
@@ -342,6 +370,15 @@ inline void wb_polar_express_h_fp64(const double* M, double* U, uint32_t Ka, uin
                          out_post_aol_spec, out_lemma1_tr);
 }
 
+inline void wb_polar_express_r_fp64(const double* M, double* U, uint32_t Ka, uint32_t Na,
+                                    int polar_mode, int iters, bool aol_precond,
+                                    double safety_init = 1.0,
+                                    double* out_post_aol_spec = nullptr,
+                                    double* out_lemma1_tr = nullptr) {
+  wb_polar_iter_div_fp64(1, M, U, Ka, Na, polar_mode, iters, aol_precond, safety_init,
+                         out_post_aol_spec, out_lemma1_tr);
+}
+
 inline void wb_polar_express_c_fp64(const double* M, double* U, uint32_t Ka, uint32_t Na,
                                     int polar_mode, int iters, bool aol_precond,
                                     double safety_init = 1.01,
@@ -459,6 +496,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
       << "// ============================================================================\n\n";
 
   // 1. Single-pass Frobenius Polar Init: W (FP32) -> X_f (FP32) + X_h (FP16)
+  const char* eps_lit = (d == 1) ? "1e-7f" : "1e-12f";
   out << "kernel void wb_polar_init_" << slug << "_f32_f16(\n"
       << "    device const float* W [[buffer(0)]],\n"
       << "    device const float* sum_sq_buf [[buffer(1)]],\n"
@@ -469,7 +507,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
       << "  const ulong total = " << d << "UL * ulong(p.M) * ulong(p.N);\n"
       << "  if (ulong(gid) >= total) return;\n"
       << "  const float fnorm = sqrt(" << d << ".0f * max(sum_sq_buf[0], 0.0f));\n"
-      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + 1e-12f));\n"
+      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + " << eps_lit << "));\n"
       << "  const float v = W[gid] * inv_f;\n"
       << "  X_f[gid] = v;\n"
       << "  X_h[gid] = half(v);\n"
@@ -483,7 +521,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
       << "  const ulong total = " << d << "UL * ulong(p.M) * ulong(p.N);\n"
       << "  if (ulong(gid) >= total) return;\n"
       << "  const float fnorm = sqrt(" << d << ".0f * max(sum_sq_buf[0], 0.0f));\n"
-      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + 1e-12f));\n"
+      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + " << eps_lit << "));\n"
       << "  X_f[gid] = W[gid] * inv_f;\n"
       << "}\n\n";
 
@@ -566,8 +604,9 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
     const std::string ty = fp16 ? "half" : "float";
     const std::string sfx = fp16 ? "_m4_fp16" : "_fp32";
 
-    // 3a. wb_herk_{h,c}_{m4_fp16,fp32}: Upper-triangle A = X*X^* (tall==0) or X^*X (tall==1) + exact mirror
-    out << "kernel void wb_herk_" << slug << sfx << "(\n"
+    // 3a. wb_herk_{h,c}_{m4_fp16,fp32} (or wb_syrk_r_{m4_fp16,fp32} for d==1): Upper-triangle A = X*X^* or X^*X + exact mirror
+    const char* herk_pfx = (d == 1) ? "wb_syrk_" : "wb_herk_";
+    out << "kernel void " << herk_pfx << slug << sfx << "(\n"
         << "    device " << ty << "* X [[buffer(0)]],\n"
         << "    device float* A_f [[buffer(1)]],\n";
     if (fp16) {
@@ -773,11 +812,13 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
         << "  auto c_neg = op_mul.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();\n"
         << "  bool has_neg = false;\n";
     detail::emit_m4_terms_switch(out, terms_fwd, d, "  ");
-    out << "  auto tXfi = tensor<device float, dextents<int32_t, 2>, tensor_inline>(X_fi + ulong(plane_out) * strideX, dextents<int32_t, 2>(N, M));\n"
-        << "  auto tXfo = tensor<device float, dextents<int32_t, 2>, tensor_inline>(X_fo + ulong(plane_out) * strideX, dextents<int32_t, 2>(N, M));\n"
+    out << "  auto tXfo = tensor<device float, dextents<int32_t, 2>, tensor_inline>(X_fo + ulong(plane_out) * strideX, dextents<int32_t, 2>(N, M));\n"
+        << "  const float a_t = p.a_t;\n"
         << "  auto cX = op_mul.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();\n"
-        << "  cX.load(tXfi.slice(col0, row0));\n"
-        << "  const float a_t = p.a_t;\n";
+        << "  if (a_t != 0.0f) {\n"
+        << "    auto tXfi = tensor<device float, dextents<int32_t, 2>, tensor_inline>(X_fi + ulong(plane_out) * strideX, dextents<int32_t, 2>(N, M));\n"
+        << "    cX.load(tXfi.slice(col0, row0));\n"
+        << "  }\n";
     if (fp16) {
       out << "  auto tXho = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ho + ulong(plane_out) * strideX, dextents<int32_t, 2>(N, M));\n"
           << "  auto cXh = op_mul.get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), half>();\n"
@@ -785,7 +826,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
           << "  for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {\n"
           << "    if (c_pos.is_valid_element(i)) {\n"
           << "      const float bx = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];\n"
-          << "      const float v = a_t * cX[i] + bx;\n"
+          << "      const float v = (a_t == 0.0f) ? bx : (a_t * cX[i] + bx);\n"
           << "      c_pos[i] = v;\n"
           << "      cXh[i] = half(v);\n"
           << "    }\n"
@@ -797,7 +838,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
           << "  for (uint16_t i = 0; i < c_pos.get_capacity(); ++i) {\n"
           << "    if (c_pos.is_valid_element(i)) {\n"
           << "      const float bx = has_neg ? (c_pos[i] - c_neg[i]) : c_pos[i];\n"
-          << "      c_pos[i] = a_t * cX[i] + bx;\n"
+          << "      c_pos[i] = (a_t == 0.0f) ? bx : (a_t * cX[i] + bx);\n"
           << "    }\n"
           << "  }\n"
           << "  c_pos.store(tXfo.slice(col0, row0));\n";
@@ -915,6 +956,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
       << "// ----------------------------------------------------------------------------\n\n";
 
   // 1. Init & AOL kernels
+  const char* cu_eps_lit = (d == 1) ? "1e-7f" : "1e-12f";
   out << "__global__ void wb_cuda_polar_init_" << slug << "_f32_f16(\n"
       << "    const float* __restrict__ W, const float* __restrict__ sum_sq_buf,\n"
       << "    float* __restrict__ X_f, __half* __restrict__ X_h, WbPolarStepParams p) {\n"
@@ -922,7 +964,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
       << "  const size_t total = " << d << "ULL * size_t(p.M) * size_t(p.N);\n"
       << "  if (gid >= total) return;\n"
       << "  const float fnorm = sqrtf(" << d << ".0f * (sum_sq_buf[0] > 0.0f ? sum_sq_buf[0] : 0.0f));\n"
-      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + 1e-12f));\n"
+      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + " << cu_eps_lit << "));\n"
       << "  const float v = W[gid] * inv_f;\n"
       << "  X_f[gid] = v;\n"
       << "  if (X_h) X_h[gid] = __float2half(v);\n"
@@ -1116,8 +1158,9 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
       (void)is_square;
     };
 
-    // 2a. wb_cuda_herk_{h,c}_{fp32,wmma_f16,wmma_bf16} (with in-register +p.diag_shift on real diagonal!)
-    out << "__global__ void wb_cuda_herk_" << slug << sfx << "(\n"
+    // 2a. wb_cuda_herk_{h,c}_{fp32,wmma_f16,wmma_bf16} (or wb_cuda_syrk_r_* for d==1)
+    const char* cu_herk_pfx = (d == 1) ? "wb_cuda_syrk_" : "wb_cuda_herk_";
+    out << "__global__ void " << cu_herk_pfx << slug << sfx << "(\n"
         << "    const " << ty << "* __restrict__ X, float* __restrict__ A_f, " << low_ty << "* __restrict__ A_h, WbPolarStepParams p) {\n"
         << "  const uint32_t G = p.M;\n"
         << "  const int M = int(G), N = int(G), K = int(p.K), plane_out = int(blockIdx.z);\n"
@@ -1193,7 +1236,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
           << "    const int gr = row0 + int(threadIdx.y) * 2 + dr, gc = col0 + int(threadIdx.x) * 2 + dc;\n"
           << "    if (gr < M && gc < N) {\n"
           << "      const size_t off = base_p + size_t(gr) * size_t(N) + size_t(gc);\n"
-          << "      const float v = p.a_t * X_fi[off] + vals[dr][dc];\n"
+          << "      const float v = (p.a_t == 0.0f) ? vals[dr][dc] : (p.a_t * X_fi[off] + vals[dr][dc]);\n"
           << "      X_fo[off] = v;\n"
           << "      if (X_ho) X_ho[off] = " << cvt_low << "(v);\n"
           << "    }\n"
@@ -1229,7 +1272,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
           << "    const int gr = row0 + lr, gc = col0 + lc;\n"
           << "    if (gr < M && gc < N) {\n"
           << "      const size_t off = base_p + size_t(gr) * size_t(N) + size_t(gc);\n"
-          << "      const float v = p.a_t * X_fi[off] + pos_reg[step];\n"
+          << "      const float v = (p.a_t == 0.0f) ? pos_reg[step] : (p.a_t * X_fi[off] + pos_reg[step]);\n"
           << "      X_fo[off] = v;\n"
           << "      if (X_ho) X_ho[off] = " << cvt_low << "(v);\n"
           << "    }\n"

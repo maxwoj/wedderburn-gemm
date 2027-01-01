@@ -17,6 +17,7 @@ EXPORT_V07      := exports/cirnomars_v0.7
 EXPORT_V08      := exports/cirnomars_v0.8
 EXPORT_V09      := exports/cirnomars_v0.9
 EXPORT_V011     := exports/cirnomars_v0.11
+EXPORT_V012     := exports/cirnomars_v0.12
 TEST_P0     := $(BUILD_DIR)/test_phase0_wedderburn
 WB_COMPILE  := $(BUILD_DIR)/wb_compile
 WB_AUTOTUNE := $(BUILD_DIR)/wb_autotune
@@ -45,13 +46,15 @@ TEST_P10_M  := $(BUILD_DIR)/test_phase10_abelian_metal
 TEST_P11_M  := $(BUILD_DIR)/test_phase11_v011_metal_neon
 TEST_P11_CU := $(BUILD_DIR)/test_phase11_v011_cuda_bf16
 TEST_P11_C  := $(BUILD_DIR)/test_phase11_c11_abi
+TEST_P12_M  := $(BUILD_DIR)/test_phase12_v012_gram_ns_metal
+TEST_P12_CU := $(BUILD_DIR)/test_phase12_v012_gram_ns_cuda
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/abelian_butterfly.hpp src/polar_v08_codegen.hpp src/subbyte_v09_codegen.hpp src/v011_ext_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/abelian_butterfly.hpp src/polar_v08_codegen.hpp src/gram_ns_v012_codegen.hpp src/subbyte_v09_codegen.hpp src/v011_ext_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
 P7_HDR      := $(CODEGEN_HDR) src/wedderburn_mps.h
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 generate-v011 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune test-phase10 test-phase11 test-phase11-cuda test-phase11-c-abi verify-lean check-clean-release test-cuda roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 generate-v011 generate-v012 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune test-phase10 test-phase11 test-phase11-cuda test-phase11-c-abi test-phase12 test-phase12-cuda verify-lean check-clean-release test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -103,6 +106,11 @@ generate-v011: $(WB_COMPILE) $(WB_AUTOTUNE) | $(BUILD_DIR)
 	./$(WB_AUTOTUNE) --default-sweep --out $(BUILD_DIR)/wb_schedule_lock_v011.json
 	./$(WB_COMPILE) $(EXPORT_V011) --all --with-radical --cuda --phase7 --phase9 --autotune-lock $(BUILD_DIR)/wb_schedule_lock_v011.json
 	cp $(BUILD_DIR)/wb_schedule_lock_v011.json $(EXPORT_V011)/wb_schedule_lock.json
+
+generate-v012: $(WB_COMPILE) $(WB_AUTOTUNE) | $(BUILD_DIR)
+	./$(WB_AUTOTUNE) --default-sweep --out $(BUILD_DIR)/wb_schedule_lock_v012.json
+	./$(WB_COMPILE) $(EXPORT_V012) --all --with-radical --cuda --phase7 --phase9 --autotune-lock $(BUILD_DIR)/wb_schedule_lock_v012.json
+	cp $(BUILD_DIR)/wb_schedule_lock_v012.json $(EXPORT_V012)/wb_schedule_lock.json
 
 $(ROOFLINE): benchmarks/roofline_metal.mm | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
@@ -189,6 +197,12 @@ $(TEST_P11_C): tests/test_phase11_c11_caller.c tests/test_phase11_c_api_impl.cpp
 	clang -std=c11 -O2 -Wall -Wextra -Werror -c tests/test_phase11_c11_caller.c -o $(BUILD_DIR)/test_phase11_c11_caller.o
 	$(CXX) -std=c++20 -O2 -fno-exceptions -fno-rtti $(BUILD_DIR)/test_phase11_c_api_impl.o $(BUILD_DIR)/test_phase11_c11_caller.o -o $@
 
+$(TEST_P12_M): tests/test_phase12_v012_gram_ns_metal.mm $(EXPORT_V012)/wedderburn_abi.h $(EXPORT_V012)/wedderburn_cpu.h $(EXPORT_V012)/wedderburn_kernels.metal | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
+$(TEST_P12_CU): tests/test_phase12_v012_gram_ns_cuda.cpp $(EXPORT_V012)/wedderburn_cuda.cuh $(EXPORT_V012)/wedderburn_abi.h $(EXPORT_V012)/wedderburn_cpu.h | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -o $@ $<
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -269,6 +283,13 @@ test-phase11: $(TEST_P11_M) $(TEST_P11_CU) $(TEST_P11_C)
 	./$(TEST_P11_CU)
 	./$(TEST_P11_C)
 
+test-phase12-cuda: $(TEST_P12_CU)
+	./$(TEST_P12_CU)
+
+test-phase12: $(TEST_P12_M) $(TEST_P12_CU)
+	./$(TEST_P12_M)
+	./$(TEST_P12_CU)
+
 check-clean-release:
 	./tools/check_clean_release.sh
 
@@ -300,6 +321,8 @@ test-sanitizers: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh | $(BUILD_DIR)
 	clang -std=c11 -O1 -g -fsanitize=undefined,bounds -fno-sanitize-recover=all -Wall -Wextra -Werror -c tests/test_phase11_c11_caller.c -o $(BUILD_DIR)/test_phase11_c_call_san.o
 	$(CXX) $(SAN_FLAGS) -fno-exceptions -fno-rtti $(BUILD_DIR)/test_phase11_c_impl_san.o $(BUILD_DIR)/test_phase11_c_call_san.o -o $(BUILD_DIR)/test_phase11_c_san
 	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase11_c_san
+	$(CXX) $(SAN_FLAGS) -pthread -o $(BUILD_DIR)/test_phase12_cu_san tests/test_phase12_v012_gram_ns_cuda.cpp
+	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase12_cu_san
 
 test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 	nvcc -O3 -std=c++20 -arch=native tests/test_cuda_parity.cu -lcublas -o $(BUILD_DIR)/test_cuda_parity
@@ -308,7 +331,7 @@ test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 test-phase10 test-phase11 check-clean-release
+test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 test-phase10 test-phase11 test-phase12 check-clean-release
 
 clean:
 	rm -rf $(BUILD_DIR)

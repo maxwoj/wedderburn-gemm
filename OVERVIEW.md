@@ -2,7 +2,7 @@
 
 > **Origin:** `[OUR IDEA: wedderburn-gemm]` grounded in verified `[THIRD-PARTY]` algebraic literature ([research/CREDITS.md](./research/CREDITS.md))
 > **License:** [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)
-> **Status:** Universal Zero-Dependency Algebraic GEMM Compiler (`v0.11`: Stages 0–4 + Stage 1B Bremner Radicals + Stage 1C Octonions + Metal 4 / NEON / CUDA `BF16` / C11 ABI + `HERK(+diag_shift)`/`AOL+PE4`/`F-PE5` + Sub-Byte `NF4`/`NF3`/`NVFP4` + In-Pack QAT + Zero-Alloc NEON Merge + Abelian Butterflies + Lean `v4.34.1` Certs + `wb_autotune`) — **`[PROVEN]`** on Apple M5 Pro & CUDA Host-Mock (`Exp 001`–`016`); real NVIDIA silicon timings remain **`[HYPOTHESIS]`**.
+> **Status:** Universal Zero-Dependency Algebraic GEMM Compiler (`v0.12`: Stages 0–4 + Stage 1B Bremner Radicals + Stage 1C Octonions + Metal 4 / NEON / CUDA `FP16`+`BF16` / C11 ABI + `SYRK`/`HERK(+diag_shift)`/`Gram-NS` + Sub-Byte `NF4`/`NF3`/`NVFP4` + In-Pack QAT + Zero-Alloc NEON Merge + Abelian Butterflies + Lean `v4.34.1` Certs + `wb_autotune`) — **`[PROVEN]`** on Apple M5 Pro & CUDA Host-Mock (`Exp 001`–`017`); real NVIDIA silicon timings remain **`[HYPOTHESIS]`**.
 
 ---
 
@@ -17,7 +17,7 @@ When a linear operator respects the multiplication law of a $d$-dimensional real
 
 ---
 
-## 2. Five-Stage Compiler Pipeline (`[PROVEN]` — `Exp 001`–`016`)
+## 2. Five-Stage Compiler Pipeline (`[PROVEN]` — `Exp 001`–`017`)
 
 ```text
 Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k) or .wb Spec
@@ -47,7 +47,7 @@ Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k) or .wb Spec
            wedderburn_abi.h         (C++20 / MSL / CUDA ABI, wb_diagnose_support, WB_AUTOTUNE_LOCK)
            wedderburn_c_api.h       (Pure C11 flat extern "C" wrapper, -fno-exceptions -fno-rtti)
            wedderburn_cpu.h         (FP64 oracle + ARM64 NEON FP32 / W8A8 SDOT / NF4 / NF3 / Zero-Alloc NF4 Merge)
-           wedderburn_kernels.metal (Metal 3/4: 236 kernels incl. Hyb8M/3M, In-Pack QAT, HERK+diag_shift, NF4_G32)
+           wedderburn_kernels.metal (Metal 3/4: 263 kernels incl. Hyb8M/3M, In-Pack QAT, SYRK/HERK+Gram-NS, NF4_G32)
            wedderburn_fused1d.metal (24 single-dispatch 0 B-scratch tile-fused Metal kernels)
            wedderburn_octonion.h    (Standalone non-associative Octonions O, R=32/64)
            wedderburn_mps.h         (Optional Apple MPS-Factored plug-in)
@@ -60,5 +60,5 @@ Structure Constants T_{ijk} (e_i e_j = sum_k T_{ijk} e_k) or .wb Spec
 ## 3. Clean Consumer Integration Contract
 
 1. `wedderburn-gemm` develops, verifies, sanitizes, and benchmarks all algebraic passes and generated kernels independently.
-2. Verified releases are frozen as immutable, SHA-256-checked drop-in bundles under `exports/cirnomars_v0.1/` through [`exports/cirnomars_v0.11/`](./exports/cirnomars_v0.11/MANIFEST.md) (each new version is a 100% backward-compatible superset of the previous one).
+2. Verified releases are frozen as immutable, SHA-256-checked drop-in bundles under `exports/cirnomars_v0.1/` through [`exports/cirnomars_v0.12/`](./exports/cirnomars_v0.12/MANIFEST.md) (each new version is a 100% backward-compatible superset of the previous one).
 3. Downstream consumers (`CirnoMars`, graph compilers via pure C11 `wedderburn_c_api.h`, or standalone C++20 `-fno-exceptions -fno-rtti` runtimes) vendor only the locked export bundle with zero build-system coupling.
