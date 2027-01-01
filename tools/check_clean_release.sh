@@ -55,14 +55,16 @@ check_pattern "Hardcoded temp directory" "$P_TMP"
 check_pattern "Email address / PII" "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 check_pattern "Hardcoded private/public IPv4" "\b(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b"
 
-# Verify v0.9 export MANIFEST.md SHA-256 checksums if present
-if [ -f "exports/cirnomars_v0.9/MANIFEST.md" ]; then
-  echo "--- Verifying exports/cirnomars_v0.9/MANIFEST.md SHA-256 checksums ---"
-  CHECKED=0
+# Verify locked export MANIFEST.md SHA-256 checksums for v0.9 and v0.11
+verify_manifest() {
+  local exp_dir="$1"
+  local manifest="$exp_dir/MANIFEST.md"
+  if [ ! -f "$manifest" ]; then return; fi
+  echo "--- Verifying $manifest SHA-256 checksums ---"
+  local CHECKED=0
   while IFS= read -r line; do
-    fname=""
-    expected=""
-    # Match markdown table row: | [file](./file) | size | `64-hex` | ...
+    local fname=""
+    local expected=""
     if [[ "$line" =~ \[([A-Za-z0-9_.-]+)\]\(\./([A-Za-z0-9_.-]+)\).*([0-9a-f]{64}) ]]; then
       fname="${BASH_REMATCH[2]}"
       expected="${BASH_REMATCH[3]}"
@@ -71,7 +73,7 @@ if [ -f "exports/cirnomars_v0.9/MANIFEST.md" ]; then
       fname="${BASH_REMATCH[2]}"
     fi
     if [ -n "$fname" ] && [ -n "$expected" ]; then
-      target="exports/cirnomars_v0.9/$fname"
+      local target="$exp_dir/$fname"
       if [ ! -f "$target" ]; then
         target="$fname"
       fi
@@ -80,6 +82,7 @@ if [ -f "exports/cirnomars_v0.9/MANIFEST.md" ]; then
         FAIL=1
         continue
       fi
+      local actual
       actual=$(shasum -a 256 "$target" | awk '{print $1}')
       if [ "$actual" != "$expected" ]; then
         echo "[FAIL] SHA-256 mismatch on $target (expected $expected, got $actual)"
@@ -88,14 +91,17 @@ if [ -f "exports/cirnomars_v0.9/MANIFEST.md" ]; then
         CHECKED=$((CHECKED + 1))
       fi
     fi
-  done < "exports/cirnomars_v0.9/MANIFEST.md"
+  done < "$manifest"
   if [ "$CHECKED" -gt 0 ]; then
-    echo "[PASS] Verified $CHECKED SHA-256 checksums in exports/cirnomars_v0.9/MANIFEST.md"
+    echo "[PASS] Verified $CHECKED SHA-256 checksums in $manifest"
   else
-    echo "[FAIL] No SHA-256 lines parsed in exports/cirnomars_v0.9/MANIFEST.md"
+    echo "[FAIL] No SHA-256 lines parsed in $manifest"
     FAIL=1
   fi
-fi
+}
+
+verify_manifest "exports/cirnomars_v0.9"
+verify_manifest "exports/cirnomars_v0.11"
 
 if [ "$FAIL" -ne 0 ]; then
   echo "=== CLEAN-RELEASE GATE FAILED ==="

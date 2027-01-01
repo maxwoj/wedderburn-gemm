@@ -16,6 +16,7 @@ EXPORT_V06      := exports/cirnomars_v0.6
 EXPORT_V07      := exports/cirnomars_v0.7
 EXPORT_V08      := exports/cirnomars_v0.8
 EXPORT_V09      := exports/cirnomars_v0.9
+EXPORT_V011     := exports/cirnomars_v0.11
 TEST_P0     := $(BUILD_DIR)/test_phase0_wedderburn
 WB_COMPILE  := $(BUILD_DIR)/wb_compile
 WB_AUTOTUNE := $(BUILD_DIR)/wb_autotune
@@ -41,13 +42,16 @@ TEST_P9_C   := $(BUILD_DIR)/test_phase9_c11_abi
 TEST_P9_AT  := $(BUILD_DIR)/test_phase9_autotune
 TEST_P10    := $(BUILD_DIR)/test_phase10_abelian_lean
 TEST_P10_M  := $(BUILD_DIR)/test_phase10_abelian_metal
+TEST_P11_M  := $(BUILD_DIR)/test_phase11_v011_metal_neon
+TEST_P11_CU := $(BUILD_DIR)/test_phase11_v011_cuda_bf16
+TEST_P11_C  := $(BUILD_DIR)/test_phase11_c11_abi
 
 SRC_HEADERS := src/linalg_fp64.hpp src/algebra_spec.hpp src/maehara_murota.hpp \
                src/bilinear_plan.hpp src/polar_ns5.hpp
-CODEGEN_HDR := $(SRC_HEADERS) src/abelian_butterfly.hpp src/polar_v08_codegen.hpp src/subbyte_v09_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
+CODEGEN_HDR := $(SRC_HEADERS) src/abelian_butterfly.hpp src/polar_v08_codegen.hpp src/subbyte_v09_codegen.hpp src/v011_ext_codegen.hpp src/wb_autotune.hpp src/codegen.hpp src/radical_decomp.hpp src/spec_parser.hpp src/cuda_codegen.hpp src/octonion_plan.hpp src/fused1d_codegen.hpp
 P7_HDR      := $(CODEGEN_HDR) src/wedderburn_mps.h
 
-.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune test-phase10 verify-lean check-clean-release test-cuda roofline clean
+.PHONY: all test test-phase0 generate generate-v02 generate-v03 generate-v04 generate-v05 generate-v05-cuda generate-v06 generate-v07 generate-v08 generate-v09 generate-v011 test-phase2 bench-all test-scrambled-gpu test-phase3 test-phase4 test-phase4b test-phase5a test-phase5b test-phase5c test-torture test-sanitizers test-phase6b test-phase7 test-phase8 test-phase8-cuda test-phase9 test-phase9-cuda test-phase9-c-abi test-phase9-autotune test-phase10 test-phase11 test-phase11-cuda test-phase11-c-abi verify-lean check-clean-release test-cuda roofline clean
 
 all: test-phase0 generate-v02 bench-all
 
@@ -94,6 +98,11 @@ generate-v09: $(WB_COMPILE) $(WB_AUTOTUNE) | $(BUILD_DIR)
 	./$(WB_AUTOTUNE) --default-sweep --out $(BUILD_DIR)/wb_schedule_lock_v09.json
 	./$(WB_COMPILE) $(EXPORT_V09) --all --with-radical --cuda --phase7 --phase9 --autotune-lock $(BUILD_DIR)/wb_schedule_lock_v09.json
 	cp $(BUILD_DIR)/wb_schedule_lock_v09.json $(EXPORT_V09)/wb_schedule_lock.json
+
+generate-v011: $(WB_COMPILE) $(WB_AUTOTUNE) | $(BUILD_DIR)
+	./$(WB_AUTOTUNE) --default-sweep --out $(BUILD_DIR)/wb_schedule_lock_v011.json
+	./$(WB_COMPILE) $(EXPORT_V011) --all --with-radical --cuda --phase7 --phase9 --autotune-lock $(BUILD_DIR)/wb_schedule_lock_v011.json
+	cp $(BUILD_DIR)/wb_schedule_lock_v011.json $(EXPORT_V011)/wb_schedule_lock.json
 
 $(ROOFLINE): benchmarks/roofline_metal.mm | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
@@ -169,6 +178,17 @@ $(TEST_P10): tests/test_phase10_abelian_lean.cpp src/abelian_butterfly.hpp src/s
 $(TEST_P10_M): tests/test_phase10_abelian_metal.mm src/abelian_butterfly.hpp src/spec_parser.hpp examples/boolean32.wb examples/cyclic32.wb | $(BUILD_DIR)
 	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
 
+$(TEST_P11_M): tests/test_phase11_v011_metal_neon.mm $(EXPORT_V011)/wedderburn_abi.h $(EXPORT_V011)/wedderburn_cpu.h $(EXPORT_V011)/wedderburn_kernels.metal | $(BUILD_DIR)
+	$(OBJCXX) $(OBJFLAGS) $(FRAMEWORKS) -o $@ $<
+
+$(TEST_P11_CU): tests/test_phase11_v011_cuda_bf16.cpp $(EXPORT_V011)/wedderburn_cuda.cuh $(EXPORT_V011)/wedderburn_abi.h $(EXPORT_V011)/wedderburn_cpu.h | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread -o $@ $<
+
+$(TEST_P11_C): tests/test_phase11_c11_caller.c tests/test_phase11_c_api_impl.cpp $(EXPORT_V011)/wedderburn_c_api.h $(EXPORT_V011)/wedderburn_abi.h $(EXPORT_V011)/wedderburn_cpu.h | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -c tests/test_phase11_c_api_impl.cpp -o $(BUILD_DIR)/test_phase11_c_api_impl.o
+	clang -std=c11 -O2 -Wall -Wextra -Werror -c tests/test_phase11_c11_caller.c -o $(BUILD_DIR)/test_phase11_c11_caller.o
+	$(CXX) -std=c++20 -O2 -fno-exceptions -fno-rtti $(BUILD_DIR)/test_phase11_c_api_impl.o $(BUILD_DIR)/test_phase11_c11_caller.o -o $@
+
 test-phase0: $(TEST_P0)
 	./$(TEST_P0)
 
@@ -238,6 +258,17 @@ test-phase10: $(TEST_P10) $(TEST_P10_M) verify-lean
 	./$(TEST_P10)
 	./$(TEST_P10_M)
 
+test-phase11-cuda: $(TEST_P11_CU)
+	./$(TEST_P11_CU)
+
+test-phase11-c-abi: $(TEST_P11_C)
+	./$(TEST_P11_C)
+
+test-phase11: $(TEST_P11_M) $(TEST_P11_CU) $(TEST_P11_C)
+	./$(TEST_P11_M)
+	./$(TEST_P11_CU)
+	./$(TEST_P11_C)
+
 check-clean-release:
 	./tools/check_clean_release.sh
 
@@ -263,6 +294,12 @@ test-sanitizers: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh | $(BUILD_DIR)
 	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase9_c_san
 	$(CXX) $(SAN_FLAGS) -o $(BUILD_DIR)/test_phase10_san tests/test_phase10_abelian_lean.cpp
 	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase10_san
+	$(CXX) $(SAN_FLAGS) -pthread -o $(BUILD_DIR)/test_phase11_cu_san tests/test_phase11_v011_cuda_bf16.cpp
+	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase11_cu_san
+	$(CXX) $(SAN_FLAGS) -fno-exceptions -fno-rtti -c tests/test_phase11_c_api_impl.cpp -o $(BUILD_DIR)/test_phase11_c_impl_san.o
+	clang -std=c11 -O1 -g -fsanitize=undefined,bounds -fno-sanitize-recover=all -Wall -Wextra -Werror -c tests/test_phase11_c11_caller.c -o $(BUILD_DIR)/test_phase11_c_call_san.o
+	$(CXX) $(SAN_FLAGS) -fno-exceptions -fno-rtti $(BUILD_DIR)/test_phase11_c_impl_san.o $(BUILD_DIR)/test_phase11_c_call_san.o -o $(BUILD_DIR)/test_phase11_c_san
+	MallocGuardEdges=1 MallocScribble=1 ./$(BUILD_DIR)/test_phase11_c_san
 
 test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 	nvcc -O3 -std=c++20 -arch=native tests/test_cuda_parity.cu -lcublas -o $(BUILD_DIR)/test_cuda_parity
@@ -271,7 +308,7 @@ test-cuda: $(BUILD_DIR)/gen_cuda/wedderburn_cuda.cuh
 roofline: $(ROOFLINE)
 	./$(ROOFLINE)
 
-test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 test-phase10 check-clean-release
+test: test-phase0 test-phase4b test-phase5a test-phase5b test-phase5c test-scrambled-gpu test-torture test-phase6b test-phase7 test-phase8 test-phase9 test-phase10 test-phase11 check-clean-release
 
 clean:
 	rm -rf $(BUILD_DIR)

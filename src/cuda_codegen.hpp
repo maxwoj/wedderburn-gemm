@@ -18,6 +18,7 @@
 #include "polar_v08_codegen.hpp"
 #include "radical_decomp.hpp"
 #include "subbyte_v09_codegen.hpp"
+#include "v011_ext_codegen.hpp"
 
 #include <cmath>
 #include <sstream>
@@ -109,20 +110,32 @@ inline void emit_cu_batch_gemm_fp32(std::ostringstream& out) {
   }
 }
 
-// Emit 2-Stage Double-Buffered Tensor Core nvcuda::wmma FP16->FP32 batched GEMM
+// Emit 2-Stage Double-Buffered Tensor Core nvcuda::wmma (FP16 or BF16)->FP32 batched GEMM
 // (64x64 CTA, 4 warps = 128 threads, grid.z = batch; overlaps LDG prefetch with WMMA MMA,
 // 1 __syncthreads() per K-tile, 16-byte aligned bank-conflict-free sA/sB/sC, exact unaligned edges!)
-inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
+inline void emit_cu_batch_gemm_wmma(std::ostringstream& out, bool is_bf16 = false) {
   struct Variant { const char* name; bool ta; bool tb; };
-  const Variant vars[3] = {
+  const Variant vars_f16[3] = {
       {"wb_cuda_batch_gemm_nn_wmma_f16", false, false},
       {"wb_cuda_batch_gemm_nt_wmma_f16", false, true},
       {"wb_cuda_batch_gemm_tn_wmma_f16", true,  false},
   };
-  for (const auto& v : vars) {
+  const Variant vars_bf16[3] = {
+      {"wb_cuda_batch_gemm_nn_wmma_bf16", false, false},
+      {"wb_cuda_batch_gemm_nt_wmma_bf16", false, true},
+      {"wb_cuda_batch_gemm_tn_wmma_bf16", true,  false},
+  };
+  const Variant* vars = is_bf16 ? vars_bf16 : vars_f16;
+  const char* ty = is_bf16 ? "__nv_bfloat16" : "__half";
+  const char* cvt = is_bf16 ? "__float2bfloat16" : "__float2half";
+  if (is_bf16) {
+    out << "#if WB_HAS_CUDA_BF16\n";
+  }
+  for (int vi = 0; vi < 3; ++vi) {
+    const auto& v = vars[vi];
     out << "__global__ void " << v.name << "(\n"
-        << "    const __half* __restrict__ A,\n"
-        << "    const __half* __restrict__ B,\n"
+        << "    const " << ty << "* __restrict__ A,\n"
+        << "    const " << ty << "* __restrict__ B,\n"
         << "    float* __restrict__ C,\n"
         << "    WbGemmParams p) {\n"
         << "  const int M = int(p.M), N = int(p.N), K = int(p.K);\n"
@@ -130,18 +143,18 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "  const int col0 = int(blockIdx.x) * 64;\n"
         << "  if (row0 >= M || col0 >= N) return;\n"
         << "  const size_t b = size_t(blockIdx.z);\n"
-        << "  const __half* Ap = A + b * size_t(M) * size_t(K);\n"
-        << "  const __half* Bp = B + b * size_t(K) * size_t(N);\n"
+        << "  const " << ty << "* Ap = A + b * size_t(M) * size_t(K);\n"
+        << "  const " << ty << "* Bp = B + b * size_t(K) * size_t(N);\n"
         << "  float* Cp = C + b * size_t(M) * size_t(N);\n"
         << "  const int tid = int(threadIdx.x);  // 128 threads = 4 warps\n"
         << "  const int warp_id = tid >> 5;\n"
         << "  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;\n"
-        << "  alignas(16) __shared__ __half sA[2][64][24];  // 16B aligned (stride 48B)\n"
-        << "  alignas(16) __shared__ __half sB[2][16][72];  // 16B aligned (stride 144B)\n"
+        << "  alignas(16) __shared__ " << ty << " sA[2][64][24];  // 16B aligned (stride 48B)\n"
+        << "  alignas(16) __shared__ " << ty << " sB[2][16][72];  // 16B aligned (stride 144B)\n"
         << "  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;\n"
         << "  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);\n"
         << "  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);\n"
-        << "  const __half hzero = __float2half(0.0f);\n";
+        << "  const " << ty << " hzero = " << cvt << "(0.0f);\n";
     if (!v.ta && !v.tb) {
       out << "  const bool fast_vec = (row0 + 64 <= M) && (col0 + 64 <= N) && ((K & 7) == 0) && ((N & 7) == 0) &&\n"
           << "                        ((reinterpret_cast<uintptr_t>(Ap) & 15U) == 0U) && ((reinterpret_cast<uintptr_t>(Bp) & 15U) == 0U);\n";
@@ -160,7 +173,7 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
           << "      wb_cu_ld128(&sB[stage][br][bc], Bp + size_t(k0 + br) * size_t(N) + size_t(col0 + bc));\n";
     } else {
       out << "      // NT: load 8 contiguous K-elements from Bp[col0+gc, k0..k0+15] via LDG.128 into registers then transpose to sB\n"
-          << "      alignas(16) __half tmpB[8];\n"
+          << "      alignas(16) " << ty << " tmpB[8];\n"
           << "      const int gc = tid >> 1, gk8 = (tid & 1) << 3;\n"
           << "      wb_cu_ld128(tmpB, Bp + size_t(col0 + gc) * size_t(K) + size_t(k0 + gk8));\n"
           << "      for (int q = 0; q < 8; ++q) sB[stage][gk8 + q][gc] = tmpB[q];\n";
@@ -186,7 +199,7 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "  int cur = 0;\n"
         << "  for (int k0 = 0; k0 < K; k0 += 16) {\n"
         << "    const int nxt = cur ^ 1;\n"
-        << "    alignas(16) __half regA[8], regB[8];\n"
+        << "    alignas(16) " << ty << " regA[8], regB[8];\n"
         << "    const int kn = k0 + 16;\n"
         << "    const bool vec_nxt = fast_vec && (kn + 16 <= K);\n"
         << "    if (kn < K) {\n"
@@ -216,8 +229,8 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "        }\n"
         << "      }\n"
         << "    }\n"
-        << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;\n"
-        << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;\n"
+        << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> a0, a1;\n"
+        << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> b0, b1;\n"
         << "    nvcuda::wmma::load_matrix_sync(a0, &sA[cur][wy +  0][0], 24);\n"
         << "    nvcuda::wmma::load_matrix_sync(a1, &sA[cur][wy + 16][0], 24);\n"
         << "    nvcuda::wmma::load_matrix_sync(b0, &sB[cur][0][wx +  0], 72);\n"
@@ -266,16 +279,19 @@ inline void emit_cu_batch_gemm_wmma(std::ostringstream& out) {
         << "  }\n"
         << "}\n\n";
   }
+  if (is_bf16) {
+    out << "#endif  // WB_CUDA_HOST_MOCK || !__CUDA_ARCH__ || __CUDA_ARCH__ >= 800\n\n";
+  }
 }
 
-// Emit fused STABLE division-leaf CUDA kernel (C: 4M, H: 16M) for BOTH FP32 and WMMA FP16!
+// Emit fused STABLE division-leaf CUDA kernel (C: 4M, H: 16M) for FP32, WMMA FP16, and WMMA BF16!
 inline void emit_cu_leaf_stable_kernel(std::ostringstream& out,
                                        const std::string& fn_name,
-                                       bool wmma_fp16,
+                                       int prec_mode,  // 0=fp32, 1=wmma_f16, 2=wmma_bf16
                                        int d, bool transA, bool transB,
                                        const Mat& U, const Mat& V, const Mat& W) {
   auto terms = codegen_detail::extract_stable_terms(U, V, W, d);
-  if (!wmma_fp16) {
+  if (prec_mode == 0) {
     out << "__global__ void " << fn_name << "(\n"
         << "    const float* __restrict__ A,\n"
         << "    const float* __restrict__ B,\n"
@@ -332,10 +348,17 @@ inline void emit_cu_leaf_stable_kernel(std::ostringstream& out,
     return;
   }
 
-  // WMMA FP16->FP32 STABLE Leaf Kernel (64x64 CTA, 4 warps = 128 threads, grid.z = d)
+  // WMMA (FP16 or BF16)->FP32 STABLE Leaf Kernel (64x64 CTA, 4 warps = 128 threads, grid.z = d)
+  const bool is_bf16 = (prec_mode == 2);
+  const char* ty = is_bf16 ? "__nv_bfloat16" : "__half";
+  const char* cvt = is_bf16 ? "__float2bfloat16" : "__float2half";
+  const char* to_f32 = is_bf16 ? "__bfloat162float" : "__half2float";
+  if (is_bf16) {
+    out << "#if WB_HAS_CUDA_BF16\n";
+  }
   out << "__global__ void " << fn_name << "(\n"
-      << "    const __half* __restrict__ A,\n"
-      << "    const __half* __restrict__ B,\n"
+      << "    const " << ty << "* __restrict__ A,\n"
+      << "    const " << ty << "* __restrict__ B,\n"
       << "    float* __restrict__ C,\n"
       << "    WbGemmParams p) {\n"
       << "  const int M = int(p.M), N = int(p.N), K = int(p.K);\n"
@@ -346,23 +369,23 @@ inline void emit_cu_leaf_stable_kernel(std::ostringstream& out,
       << "  const int tid = int(threadIdx.x);\n"
       << "  const int warp_id = tid >> 5;\n"
       << "  const int wy = (warp_id >> 1) * 32, wx = (warp_id & 1) * 32;\n"
-      << "  __shared__ __half sA[64][24], sB[16][72];\n"
+      << "  __shared__ " << ty << " sA[64][24], sB[16][72];\n"
       << "  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;\n"
       << "  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);\n"
       << "  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);\n"
-      << "  const __half hzero = __float2half(0.0f);\n"
+      << "  const " << ty << " hzero = " << cvt << "(0.0f);\n"
       << "  auto run_pair = [&](int cA, int cB, bool neg) {\n"
-      << "    const __half* Ap = A + size_t(cA) * sA_p;\n"
-      << "    const __half* Bp = B + size_t(cB) * sB_p;\n"
+      << "    const " << ty << "* Ap = A + size_t(cA) * sA_p;\n"
+      << "    const " << ty << "* Bp = B + size_t(cB) * sB_p;\n"
       << "    for (int k0 = 0; k0 < K; k0 += 16) {\n"
       << "      for (int step = 0; step < 8; ++step) {\n"
       << "        const int idx = tid + step * 128;\n"
       << "        const int ar = idx >> 4, ac = idx & 15;\n"
       << "        const int gr = row0 + ar, gk = k0 + ac;\n"
-      << "        __half va = (gr < M && gk < K) ? Ap["
+      << "        " << ty << " va = (gr < M && gk < K) ? Ap["
       << (transA ? "size_t(gk) * size_t(M) + size_t(gr)" : "size_t(gr) * size_t(K) + size_t(gk)")
       << "] : hzero;\n"
-      << "        sA[ar][ac] = neg ? __float2half(-__half2float(va)) : va;\n"
+      << "        sA[ar][ac] = neg ? " << cvt << "(-" << to_f32 << "(va)) : va;\n"
       << "        const int br = idx >> 6, bc = idx & 63;\n"
       << "        const int gkB = k0 + br, gcB = col0 + bc;\n"
       << "        sB[br][bc] = (gkB < K && gcB < N) ? Bp["
@@ -370,8 +393,8 @@ inline void emit_cu_leaf_stable_kernel(std::ostringstream& out,
       << "] : hzero;\n"
       << "      }\n"
       << "      __syncthreads();\n"
-      << "      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> a0, a1;\n"
-      << "      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> b0, b1;\n"
+      << "      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> a0, a1;\n"
+      << "      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> b0, b1;\n"
       << "      nvcuda::wmma::load_matrix_sync(a0, &sA[wy +  0][0], 24);\n"
       << "      nvcuda::wmma::load_matrix_sync(a1, &sA[wy + 16][0], 24);\n"
       << "      nvcuda::wmma::load_matrix_sync(b0, &sB[0][wx +  0], 72);\n"
@@ -406,6 +429,9 @@ inline void emit_cu_leaf_stable_kernel(std::ostringstream& out,
       << "      Cp[off] = (p.beta == 0.0f) ? (p.alpha * v) : (p.alpha * v + p.beta * Cp[off]);\n"
       << "    }\n"
       << "  }\n}\n\n";
+  if (is_bf16) {
+    out << "#endif  // WB_CUDA_HOST_MOCK || !__CUDA_ARCH__ || __CUDA_ARCH__ >= 800\n\n";
+  }
 }
 
 // Emit CUDA pack kernel (SoA / RM_Split / PolarNS5 Phi-pack) for any Wedderburn decomposition!
@@ -554,11 +580,13 @@ inline void emit_cu_wb_unpack_kernel(std::ostringstream& out,
   out << "}\n\n";
 }
 
-// Emit CUDA MIN_MUL bridges (RM -> U/W, SoA -> V persistent, Q -> RM, Q -> SoA)
+// Emit CUDA MIN_MUL bridges (RM -> U/W, SoA -> V persistent, Q -> RM, Q -> SoA; FP32, FP16, & BF16)
 inline void emit_cu_minmul_bridges(std::ostringstream& out, const std::string& slug,
                                    int d, const BilinearPlan& mp) {
-  auto emit_rm_prep = [&](const std::string& fn, bool dst_fp16, const Mat& M_lin) {
-    const char* dty = dst_fp16 ? "__half" : "float";
+  auto emit_rm_prep = [&](const std::string& fn, int dst_mode, const Mat& M_lin) {
+    const char* dty = (dst_mode == 2) ? "__nv_bfloat16" : (dst_mode == 1 ? "__half" : "float");
+    const char* cvt = (dst_mode == 2) ? "__float2bfloat16" : (dst_mode == 1 ? "__float2half" : "");
+    if (dst_mode == 2) out << "#if WB_HAS_CUDA_BF16\n";
     out << "__global__ void " << fn << "(const float* __restrict__ src, " << dty
         << "* __restrict__ dst, WbBridgeParams p) {\n"
         << "  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;\n"
@@ -572,12 +600,16 @@ inline void emit_cu_minmul_bridges(std::ostringstream& out, const std::string& s
     for (int k = 0; k < mp.rank; ++k) {
       std::string expr = emit_cu_lincomb(M_lin, k, d, "s");
       out << "  dst[" << k << "ULL * plane + pos] = "
-          << (dst_fp16 ? ("__float2half(" + expr + ")") : expr) << ";\n";
+          << (cvt[0] ? (std::string(cvt) + "(" + expr + ")") : expr) << ";\n";
     }
-    out << "}\n\n";
+    out << "}\n";
+    if (dst_mode == 2) out << "#endif\n";
+    out << "\n";
   };
-  auto emit_soa_prep = [&](const std::string& fn, bool dst_fp16, const Mat& M_lin) {
-    const char* dty = dst_fp16 ? "__half" : "float";
+  auto emit_soa_prep = [&](const std::string& fn, int dst_mode, const Mat& M_lin) {
+    const char* dty = (dst_mode == 2) ? "__nv_bfloat16" : (dst_mode == 1 ? "__half" : "float");
+    const char* cvt = (dst_mode == 2) ? "__float2bfloat16" : (dst_mode == 1 ? "__float2half" : "");
+    if (dst_mode == 2) out << "#if WB_HAS_CUDA_BF16\n";
     out << "__global__ void " << fn << "(const float* __restrict__ src, " << dty
         << "* __restrict__ dst, uint32_t plane_elems) {\n"
         << "  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;\n"
@@ -588,9 +620,11 @@ inline void emit_cu_minmul_bridges(std::ostringstream& out, const std::string& s
     for (int k = 0; k < mp.rank; ++k) {
       std::string expr = emit_cu_lincomb(M_lin, k, d, "s");
       out << "  dst[" << k << "ULL * stride + size_t(gid)] = "
-          << (dst_fp16 ? ("__float2half(" + expr + ")") : expr) << ";\n";
+          << (cvt[0] ? (std::string(cvt) + "(" + expr + ")") : expr) << ";\n";
     }
-    out << "}\n\n";
+    out << "}\n";
+    if (dst_mode == 2) out << "#endif\n";
+    out << "\n";
   };
   auto emit_recomb = [&](const std::string& fn, bool rm_out, const Mat& W_eff) {
     Mat W_T = W_eff.transpose();
@@ -625,14 +659,17 @@ inline void emit_cu_minmul_bridges(std::ostringstream& out, const std::string& s
     out << "}\n\n";
   };
 
-  emit_rm_prep("wb_cuda_rm_to_minmul_U_" + slug + "_f16", true, mp.U);
-  emit_rm_prep("wb_cuda_rm_to_minmul_W_" + slug + "_f16", true, mp.W);
-  emit_rm_prep("wb_cuda_rm_to_minmul_U_" + slug + "_f32", false, mp.U);
-  emit_rm_prep("wb_cuda_rm_to_minmul_W_" + slug + "_f32", false, mp.W);
-  emit_soa_prep("wb_cuda_soa_to_minmul_U_" + slug + "_f32", false, mp.U);
-  emit_soa_prep("wb_cuda_soa_to_minmul_V_" + slug + "_f32_to_f16", true, mp.V);
-  emit_soa_prep("wb_cuda_soa_to_minmul_V_" + slug + "_f32", false, mp.V);
-  emit_soa_prep("wb_cuda_soa_to_minmul_W_" + slug + "_f32", false, mp.W);
+  emit_rm_prep("wb_cuda_rm_to_minmul_U_" + slug + "_f16", 1, mp.U);
+  emit_rm_prep("wb_cuda_rm_to_minmul_W_" + slug + "_f16", 1, mp.W);
+  emit_rm_prep("wb_cuda_rm_to_minmul_U_" + slug + "_bf16", 2, mp.U);
+  emit_rm_prep("wb_cuda_rm_to_minmul_W_" + slug + "_bf16", 2, mp.W);
+  emit_rm_prep("wb_cuda_rm_to_minmul_U_" + slug + "_f32", 0, mp.U);
+  emit_rm_prep("wb_cuda_rm_to_minmul_W_" + slug + "_f32", 0, mp.W);
+  emit_soa_prep("wb_cuda_soa_to_minmul_U_" + slug + "_f32", 0, mp.U);
+  emit_soa_prep("wb_cuda_soa_to_minmul_V_" + slug + "_f32_to_f16", 1, mp.V);
+  emit_soa_prep("wb_cuda_soa_to_minmul_V_" + slug + "_f32_to_bf16", 2, mp.V);
+  emit_soa_prep("wb_cuda_soa_to_minmul_V_" + slug + "_f32", 0, mp.V);
+  emit_soa_prep("wb_cuda_soa_to_minmul_W_" + slug + "_f32", 0, mp.W);
   emit_recomb("wb_cuda_minmul_W_to_rm_" + slug + "_f32", true, mp.W);
   emit_recomb("wb_cuda_minmul_U_to_rm_" + slug + "_f32", true, mp.U);
   emit_recomb("wb_cuda_recombine_W_" + slug + "_f32", false, mp.W);
@@ -748,21 +785,43 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "#if !defined(WB_CUDA_HOST_MOCK)\n"
       << "#include <cuda_runtime.h>\n"
       << "#include <cuda_fp16.h>\n"
+      << "#include <cuda_bf16.h>\n"
       << "#include <mma.h>\n"
       << "#endif\n"
       << "#include <cmath>\n"
       << "#include <cstddef>\n"
       << "#include <cstdint>\n"
       << "#include <cstring>\n\n"
+      << "#if defined(WB_CUDA_HOST_MOCK)\n"
+      << "#if defined(WB_CUDA_HOST_MOCK_HAS_BF16)\n"
+      << "#define WB_HAS_CUDA_BF16 1\n"
+      << "#else\n"
+      << "#define WB_HAS_CUDA_BF16 0\n"
+      << "#endif\n"
+      << "#elif !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)\n"
+      << "#define WB_HAS_CUDA_BF16 1\n"
+      << "#else\n"
+      << "#define WB_HAS_CUDA_BF16 0\n"
+      << "#endif\n\n"
       << "// 128-bit aligned vector load/store (compiles to LDG.E.128 / STS.128 on nvcc; UB-free on host mock!)\n"
       << "#if defined(__CUDA_ARCH__)\n"
       << "__device__ __forceinline__ void wb_cu_ld128(__half* dst8, const __half* src8) {\n"
       << "  *reinterpret_cast<uint4*>(dst8) = *reinterpret_cast<const uint4*>(src8);\n"
       << "}\n"
+      << "#if WB_HAS_CUDA_BF16\n"
+      << "__device__ __forceinline__ void wb_cu_ld128(__nv_bfloat16* dst8, const __nv_bfloat16* src8) {\n"
+      << "  *reinterpret_cast<uint4*>(dst8) = *reinterpret_cast<const uint4*>(src8);\n"
+      << "}\n"
+      << "#endif\n"
       << "#else\n"
       << "inline void wb_cu_ld128(__half* dst8, const __half* src8) {\n"
       << "  std::memcpy(dst8, src8, 16);\n"
       << "}\n"
+      << "#if WB_HAS_CUDA_BF16\n"
+      << "inline void wb_cu_ld128(__nv_bfloat16* dst8, const __nv_bfloat16* src8) {\n"
+      << "  std::memcpy(dst8, src8, 16);\n"
+      << "}\n"
+      << "#endif\n"
       << "#endif\n\n"
       << "// CUDA Launch-Grid Helpers (prevents CTA/warp mismatch)\n"
       << "inline dim3 wb_cuda_grid_wmma(uint32_t M, uint32_t N, uint32_t z = 1U) {\n"
@@ -800,6 +859,20 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n"
       << "  if (i < count) dst[i] = __float2half(src[i]);\n"
       << "}\n\n"
+      << "#if WB_HAS_CUDA_BF16\n"
+      << "__global__ void wb_cuda_cast_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint32_t count) {\n"
+      << "  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  if (i < count) dst[i] = __float2bfloat16(src[i]);\n"
+      << "}\n\n"
+      << "__global__ void wb_cuda_rm_to_soa_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, WbBridgeParams p) {\n"
+      << "  const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;\n"
+      << "  const uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  const uint32_t D = p.n * p.K_a;\n"
+      << "  if (r >= p.M || col >= D) return;\n"
+      << "  const uint32_t comp = col / p.K_a, k = col - comp * p.K_a;\n"
+      << "  dst[size_t(comp) * size_t(p.M) * size_t(p.K_a) + size_t(r) * size_t(p.K_a) + size_t(k)] = __float2bfloat16(src[size_t(r) * size_t(D) + size_t(col)]);\n"
+      << "}\n"
+      << "#endif\n\n"
       << "__global__ void wb_cuda_axpby_f32(const float* __restrict__ x, const float* __restrict__ y, float* __restrict__ dst, WbAxpbyParams p) {\n"
       << "  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n"
       << "  if (i < p.count) dst[i] = p.a * x[i] + p.b * y[i];\n"
@@ -955,9 +1028,10 @@ inline std::string emit_wedderburn_cuda_cuh(
       << "  }\n"
       << "}\n\n";
 
-  // Batched real GEMMs (FP32 + WMMA Tensor Core FP16->FP32)
+  // Batched real GEMMs (FP32 + WMMA Tensor Core FP16->FP32 + Native BF16->FP32)
   detail::emit_cu_batch_gemm_fp32(out);
-  detail::emit_cu_batch_gemm_wmma(out);
+  detail::emit_cu_batch_gemm_wmma(out, false);
+  detail::emit_cu_batch_gemm_wmma(out, true);
 
   // Per-algebra kernels
   for (const auto& t : targets) {
@@ -968,13 +1042,19 @@ inline std::string emit_wedderburn_cuda_cuh(
         << "// ----------------------------------------------------------------------------\n\n";
     if (is_direct_division_leaf(t.dec)) {
       const auto& sp = t.stable_plan;
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_fwd_" + s + "_fp32", false, d, false, false, sp.U, sp.V, sp.W);
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_fp32", false, d, false, true, sp.W, sp.V, sp.U);
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_fp32", false, d, true, false, sp.U, sp.W, sp.V);
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_fwd_" + s + "_wmma_f16", true, d, false, false, sp.U, sp.V, sp.W);
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_wmma_f16", true, d, false, true, sp.W, sp.V, sp.U);
-      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_wmma_f16", true, d, true, false, sp.U, sp.W, sp.V);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_fwd_" + s + "_fp32", 0, d, false, false, sp.U, sp.V, sp.W);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_fp32", 0, d, false, true, sp.W, sp.V, sp.U);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_fp32", 0, d, true, false, sp.U, sp.W, sp.V);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_fwd_" + s + "_wmma_f16", 1, d, false, false, sp.U, sp.V, sp.W);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_wmma_f16", 1, d, false, true, sp.W, sp.V, sp.U);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_wmma_f16", 1, d, true, false, sp.U, sp.W, sp.V);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_fwd_" + s + "_wmma_bf16", 2, d, false, false, sp.U, sp.V, sp.W);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dA_" + s + "_wmma_bf16", 2, d, false, true, sp.W, sp.V, sp.U);
+      detail::emit_cu_leaf_stable_kernel(out, "wb_cuda_gemm_bwd_dB_" + s + "_wmma_bf16", 2, d, true, false, sp.U, sp.W, sp.V);
       detail::emit_cu_minmul_bridges(out, s, d, t.minmul_plan);
+      if (s == "h") {
+        v011_ext::emit_v11_cuda_qat_pack_h(out, t.minmul_plan);
+      }
       polar_v08::emit_polar_v08_cuda_leaf(out, s, d, sp);
       subbyte_v09::emit_v09_cuda_nvfp4_leaf(out, s, d, sp);
     }
@@ -1083,6 +1163,26 @@ inline std::string emit_wedderburn_cuda_cublas_cuh() {
       << "      &beta, C, CUDA_R_32F, int(N), stC, int(batch),\n"
       << "      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);\n"
       << "}\n\n"
+      << "// Phase 11 (v0.11): Native BF16 Strided-Batched GEMM via cuBLAS (sm_80..sm_120a B200, max 3.4e38!)\n"
+      << "#if WB_HAS_CUDA_BF16\n"
+      << "inline cublasStatus_t cublas_batch_gemm_bf16(\n"
+      << "    cublasHandle_t handle, bool transA, bool transB,\n"
+      << "    uint32_t M, uint32_t N, uint32_t K, float alpha,\n"
+      << "    const __nv_bfloat16* A, const __nv_bfloat16* B, float beta, float* C, uint32_t batch) {\n"
+      << "  const cublasOperation_t opA = transA ? CUBLAS_OP_T : CUBLAS_OP_N;\n"
+      << "  const cublasOperation_t opB = transB ? CUBLAS_OP_T : CUBLAS_OP_N;\n"
+      << "  const int ldA = transA ? int(M) : int(K);\n"
+      << "  const int ldB = transB ? int(K) : int(N);\n"
+      << "  const long long stA = (long long)M * (long long)K;\n"
+      << "  const long long stB = (long long)K * (long long)N;\n"
+      << "  const long long stC = (long long)M * (long long)N;\n"
+      << "  return cublasGemmStridedBatchedEx(\n"
+      << "      handle, opB, opA, int(N), int(M), int(K),\n"
+      << "      &alpha, B, CUDA_R_16BF, ldB, stB, A, CUDA_R_16BF, ldA, stA,\n"
+      << "      &beta, C, CUDA_R_32F, int(N), stC, int(batch),\n"
+      << "      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);\n"
+      << "}\n"
+      << "#endif\n\n"
       << "// Exact 4M Complex GEMM via cuBLAS (op: 0=fwd NN, 1=bwd_dA NT [conj B], 2=bwd_dB TN [conj A])\n"
       << "inline void cublas_complex_gemm(cublasHandle_t handle, int op, bool fp16,\n"
       << "                                uint32_t M, uint32_t N, uint32_t K,\n"
@@ -1231,28 +1331,29 @@ inline std::string emit_wedderburn_cuda_cublas_cuh() {
       << "  }\n"
       << "  wb_cuda_polar_unpack_cl30_f32<<<wb_cuda_grid_2d(Na, Ka), wb_cuda_block_2d()>>>(d_X, d_U, {Ka, Na, 0U, 1.0f, 0.0f});\n"
       << "}\n\n"
-      << "// Phase 8 (v0.8): Zero-CPU-Sync On-GPU CUDA Polar Express + AOL_QuatH Driver\n"
+      << "// Phase 8 (v0.8) + Phase 11 (v0.11): Zero-CPU-Sync On-GPU CUDA Polar Express (F-PE5 / AOL+PE4) + diag_shift Driver\n"
       << "inline void polar_express_h_wmma_f16(const float* d_W, float* d_U, uint32_t Ka, uint32_t Na,\n"
       << "                                     int polar_mode, int iters, bool aol_precond,\n"
       << "                                     float* d_X0_f, __half* d_X0_h, float* d_X1_f, __half* d_X1_h,\n"
       << "                                     float* d_A_f, __half* d_A_h, __half* d_B_h,\n"
-      << "                                     float* d_s_aol, float* d_part, float* d_sum, float safety = 1.01f) {\n"
+      << "                                     float* d_s_aol, float* d_part, float* d_sum,\n"
+      << "                                     float safety = 1.01f, float diag_shift = 0.0f) {\n"
       << "  const uint32_t total = 4U * Ka * Na, tall = (Ka > Na) ? 1U : 0U, G = tall ? Na : Ka, K_g = tall ? Ka : Na;\n"
       << "  const uint32_t n_part = std::min(256U, std::max(1U, wb_ceil_div(total, 256U)));\n"
       << "  wb_cuda_sum_sq_part_f32<<<dim3(n_part), dim3(256U)>>>(d_W, d_part, total);\n"
       << "  wb_cuda_sum_sq_final_f32<<<dim3(1U), dim3(256U)>>>(d_part, d_sum, n_part);\n"
       << "  wb_cuda_polar_init_h_f32_f16<<<wb_cuda_grid_1d(total), wb_cuda_block_1d()>>>(\n"
-      << "      d_W, d_sum, d_X0_f, d_X0_h, {Ka, Na, 0U, tall, 0.0f, 0.0f, 0.0f, aol_precond ? 1.0f : safety});\n"
+      << "      d_W, d_sum, d_X0_f, d_X0_h, {Ka, Na, 0U, tall, 0.0f, 0.0f, 0.0f, aol_precond ? 1.0f : safety, 0.0f});\n"
       << "  bool have_A = false;\n"
       << "  if (aol_precond) {\n"
       << "    wb_cuda_herk_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
-      << "        d_X0_h, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "        d_X0_h, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, diag_shift});\n"
       << "    wb_cuda_polar_aol_scales_h_f32<<<wb_cuda_grid_aol_scales(G), dim3(256U)>>>(\n"
-      << "        d_A_f, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "        d_A_f, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
       << "    wb_cuda_polar_aol_apply_a_h_f32_f16<<<wb_cuda_grid_2d(G, G), wb_cuda_block_2d()>>>(\n"
-      << "        d_A_f, d_A_h, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "        d_A_f, d_A_h, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
       << "    wb_cuda_polar_aol_apply_x_h_f32_f16<<<wb_cuda_grid_2d(Na, Ka), wb_cuda_block_2d()>>>(\n"
-      << "        d_X0_f, d_X0_h, d_s_aol, {Ka, Na, G, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "        d_X0_f, d_X0_h, d_s_aol, {Ka, Na, G, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
       << "    have_A = true;\n"
       << "  }\n"
       << "  float* xf_cur = d_X0_f; __half* xh_cur = d_X0_h;\n"
@@ -1261,14 +1362,56 @@ inline std::string emit_wedderburn_cuda_cublas_cuh() {
       << "    const WbPolarTriple tr = wb_get_polar_triple(polar_mode, it, iters, true);\n"
       << "    if (!have_A) {\n"
       << "      wb_cuda_herk_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
-      << "          xh_cur, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety});\n"
+      << "          xh_cur, d_A_f, d_A_h, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, (it == 0) ? diag_shift : 0.0f});\n"
       << "    }\n"
       << "    have_A = false;\n"
       << "    wb_cuda_polar_b_h_wmma_f16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
-      << "        d_A_h, d_A_f, nullptr, d_B_h, {G, G, G, tall, float(tr.a), float(tr.b), float(tr.c), safety});\n"
+      << "        d_A_h, d_A_f, nullptr, d_B_h, {G, G, G, tall, float(tr.a), float(tr.b), float(tr.c), safety, 0.0f});\n"
       << "    wb_cuda_polar_x_h_wmma_f16<<<wb_cuda_grid_wmma(Ka, Na, 4U), wb_cuda_block_wmma()>>>(\n"
-      << "        d_B_h, xh_cur, xf_cur, xf_nxt, xh_nxt, {Ka, Na, G, tall, float(tr.a), float(tr.b), float(tr.c), safety});\n"
+      << "        d_B_h, xh_cur, xf_cur, xf_nxt, xh_nxt, {Ka, Na, G, tall, float(tr.a), float(tr.b), float(tr.c), safety, 0.0f});\n"
       << "    std::swap(xf_cur, xf_nxt); std::swap(xh_cur, xh_nxt);\n"
+      << "  }\n"
+      << "  cudaMemcpyAsync(d_U, xf_cur, size_t(total) * 4, cudaMemcpyDeviceToDevice);\n"
+      << "}\n\n"
+      << "// Phase 11 (v0.11): Native BF16 Zero-CPU-Sync On-GPU CUDA Polar Express (F-PE5 / AOL+PE4) + diag_shift Driver (sm_80..sm_120a)\n"
+      << "inline void polar_express_h_wmma_bf16(const float* d_W, float* d_U, uint32_t Ka, uint32_t Na,\n"
+      << "                                      int polar_mode, int iters, bool aol_precond,\n"
+      << "                                      float* d_X0_f, __nv_bfloat16* d_X0_bf, float* d_X1_f, __nv_bfloat16* d_X1_bf,\n"
+      << "                                      float* d_A_f, __nv_bfloat16* d_A_bf, __nv_bfloat16* d_B_bf,\n"
+      << "                                      float* d_s_aol, float* d_part, float* d_sum,\n"
+      << "                                      float safety = 1.01f, float diag_shift = 0.0f) {\n"
+      << "  const uint32_t total = 4U * Ka * Na, tall = (Ka > Na) ? 1U : 0U, G = tall ? Na : Ka, K_g = tall ? Ka : Na;\n"
+      << "  const uint32_t n_part = std::min(256U, std::max(1U, wb_ceil_div(total, 256U)));\n"
+      << "  wb_cuda_sum_sq_part_f32<<<dim3(n_part), dim3(256U)>>>(d_W, d_part, total);\n"
+      << "  wb_cuda_sum_sq_final_f32<<<dim3(1U), dim3(256U)>>>(d_part, d_sum, n_part);\n"
+      << "  wb_cuda_polar_init_h_f32_bf16<<<wb_cuda_grid_1d(total), wb_cuda_block_1d()>>>(\n"
+      << "      d_W, d_sum, d_X0_f, d_X0_bf, {Ka, Na, 0U, tall, 0.0f, 0.0f, 0.0f, aol_precond ? 1.0f : safety, 0.0f});\n"
+      << "  bool have_A = false;\n"
+      << "  if (aol_precond) {\n"
+      << "    wb_cuda_herk_h_wmma_bf16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_X0_bf, d_A_f, d_A_bf, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, diag_shift});\n"
+      << "    wb_cuda_polar_aol_scales_h_f32<<<wb_cuda_grid_aol_scales(G), dim3(256U)>>>(\n"
+      << "        d_A_f, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
+      << "    wb_cuda_polar_aol_apply_a_h_f32_bf16<<<wb_cuda_grid_2d(G, G), wb_cuda_block_2d()>>>(\n"
+      << "        d_A_f, d_A_bf, d_s_aol, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
+      << "    wb_cuda_polar_aol_apply_x_h_f32_bf16<<<wb_cuda_grid_2d(Na, Ka), wb_cuda_block_2d()>>>(\n"
+      << "        d_X0_f, d_X0_bf, d_s_aol, {Ka, Na, G, tall, 0.0f, 0.0f, 0.0f, safety, 0.0f});\n"
+      << "    have_A = true;\n"
+      << "  }\n"
+      << "  float* xf_cur = d_X0_f; __nv_bfloat16* xbf_cur = d_X0_bf;\n"
+      << "  float* xf_nxt = d_X1_f; __nv_bfloat16* xbf_nxt = d_X1_bf;\n"
+      << "  for (int it = 0; it < iters; ++it) {\n"
+      << "    const WbPolarTriple tr = wb_get_polar_triple(polar_mode, it, iters, true);\n"
+      << "    if (!have_A) {\n"
+      << "      wb_cuda_herk_h_wmma_bf16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "          xbf_cur, d_A_f, d_A_bf, {G, G, K_g, tall, 0.0f, 0.0f, 0.0f, safety, (it == 0) ? diag_shift : 0.0f});\n"
+      << "    }\n"
+      << "    have_A = false;\n"
+      << "    wb_cuda_polar_b_h_wmma_bf16<<<wb_cuda_grid_herk_wmma(G, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_A_bf, d_A_f, nullptr, d_B_bf, {G, G, G, tall, float(tr.a), float(tr.b), float(tr.c), safety, 0.0f});\n"
+      << "    wb_cuda_polar_x_h_wmma_bf16<<<wb_cuda_grid_wmma(Ka, Na, 4U), wb_cuda_block_wmma()>>>(\n"
+      << "        d_B_bf, xbf_cur, xf_cur, xf_nxt, xbf_nxt, {Ka, Na, G, tall, float(tr.a), float(tr.b), float(tr.c), safety, 0.0f});\n"
+      << "    std::swap(xf_cur, xf_nxt); std::swap(xbf_cur, xbf_nxt);\n"
       << "  }\n"
       << "  cudaMemcpyAsync(d_U, xf_cur, size_t(total) * 4, cudaMemcpyDeviceToDevice);\n"
       << "}\n"

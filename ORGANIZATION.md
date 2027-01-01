@@ -8,7 +8,7 @@ wedderburn-gemm/
 ├── README.md                        # Public overview, 9-algebra catalog & quickstart
 ├── STATUS.md                        # Producer dashboard, contract checklist & export SHA-256s
 ├── OVERVIEW.md                      # Five-stage compiler architecture & integration contract
-├── ROADMAP.md                       # Falsifiable phased roadmap (Phases 0–9)
+├── ROADMAP.md                       # Falsifiable phased roadmap (Phases 0–11)
 ├── ORGANIZATION.md                  # This file
 ├── AGENTS.md                        # Epistemic discipline, provenance, verification & Hostile Review
 ├── Makefile                         # Zero-dependency C++20 / C11 / ObjC++ Metal build, test & sanitizer targets
@@ -24,6 +24,7 @@ wedderburn-gemm/
 │   ├── abelian_butterfly.hpp        #   Phase 10 bounded-coeff O(d log d) FWHT/Radix-2/Good-Thomas CRT pass
 │   ├── polar_v08_codegen.hpp        #   Phase 8 Hermitian HERK/HERSQ, AOL, & fused Polar Express emitter
 │   ├── subbyte_v09_codegen.hpp      #   Phase 9 NF4_G32, NF3_G16_U8, NVFP4_G16, C11 ABI & diagnostics
+│   ├── v011_ext_codegen.hpp         #   Phase 11 In-Pack NF4/NF3 QAT, Zero-Alloc NEON Merge & Soft Musec FP64
 │   ├── fused1d_codegen.hpp          #   Phase 7 1-dispatch tile-fused (0 B scratch) Metal emitter
 │   ├── codegen.hpp                  #   Stage 4 multi-backend ABI/CPU/NEON/Metal 3 & 4 codegen
 │   ├── cuda_codegen.hpp             #   Stage 4B zero-dependency CUDA/WMMA + cuBLAS plug-in emitter
@@ -35,8 +36,8 @@ wedderburn-gemm/
 ├── examples/                        # Custom .wb specs (cl20, cl31, pga2d, boolean32, cyclic32, split_complex, cyclic_c3, bad_rx3)
 ├── formal/lean4/                    # Zero-Mathlib Lean v4.34.1 constructive bilinear certificates (WedderburnSpec/Certs/AxiomAudit)
 ├── exports/                         # Immutable, SHA-256-verified drop-in release bundles:
-│   ├── cirnomars_v0.1/ .. v0.8/     #   Historical locked bundles (untouched)
-│   └── cirnomars_v0.9/              #   Latest v0.9 superset bundle + MANIFEST.md + wb_schedule_lock.json
+│   ├── cirnomars_v0.1/ .. v0.9/     #   Historical locked bundles (untouched)
+│   └── cirnomars_v0.11/             #   Latest v0.11 superset bundle + MANIFEST.md + wb_schedule_lock.json
 ├── tests/                           # Requirement-traced FP64, NEON, Metal 4, CUDA mock, C11 & torture suites
 ├── benchmarks/                      # Empirical Apple Silicon roofline & all-algebra GEMM benchmarks
 ├── tools/                           # Automation scripts:
@@ -47,7 +48,7 @@ wedderburn-gemm/
 └── research/
     ├── README.md                    # Research archive, specs & experiment index
     ├── CREDITS.md                   # Canonical provenance & mathematical literature ledger
-    ├── specs/                       # Versioned requirement-traced subsystem specifications (Phases 7–9)
+    ├── specs/                       # Versioned requirement-traced subsystem specifications (Phases 7–11)
     ├── notes/                       # External researcher benchmark tracking notes
-    └── experiments/                 # Numbered experiment logs (000-template .. 014-phase9-v09)
+    └── experiments/                 # Numbered experiment logs (000-template .. 016-phase11-v011)
 ```

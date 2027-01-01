@@ -59,7 +59,7 @@ inline std::vector<std::vector<StableTerm>> extract_stable_terms(
 // ============================================================================
 inline std::string emit_polar_v08_abi_structs() {
   return R"ABI(
-// Phase 8 (v0.8): Parameterized Polar Express / HERK / AOL ABI
+// Phase 8 (v0.8) + Phase 11 (v0.11): Parameterized Polar Express / HERK / AOL / Soft Musec ABI
 struct WbPolarStepParams {
   uint32_t M;      // output rows (G for HERK/HERSQ/polar_b; Ka for polar_x)
   uint32_t N;      // output cols (G for HERK/HERSQ/polar_b; Na for polar_x)
@@ -69,6 +69,11 @@ struct WbPolarStepParams {
   float    b_t;    // quadratic coeff b_t
   float    c_t;    // quartic coeff c_t
   float    safety; // AOL safety divisor (default 1.01f) or init safety
+#if defined(__METAL_VERSION__)
+  float    diag_shift;        // Phase 11 (v0.11): Soft Musec diagonal shift (+d^2 I) in HERK
+#else
+  float    diag_shift = 0.0f; // Phase 11 (v0.11): Soft Musec diagonal shift (+d^2 I) in HERK (0 = v0.10 bit-exact)
+#endif
 };
 )ABI";
 }
@@ -400,7 +405,8 @@ inline void emit_m4_tri_decode(std::ostringstream& out) {
 
 inline void emit_m4_herm_mirror_store(std::ostringstream& out,
                                       bool write_f32, const char* dst_f32,
-                                      bool write_f16, const char* dst_f16) {
+                                      bool write_f16, const char* dst_f16,
+                                      bool add_diag_shift = false) {
   out << "  threadgroup float sTile[64 * 64];\n"
       << "  auto tTile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(\n"
       << "      sTile, dextents<int32_t, 2>(64, 64));\n"
@@ -428,7 +434,7 @@ inline void emit_m4_herm_mirror_store(std::ostringstream& out,
         << "        " << dst_f16 << "[off_l] = half(mv);\n";
   }
   out << "      } else if (gr == gc) {\n"
-      << "        const float v = (plane_out == 0) ? sTile[idx] : 0.0f;\n"
+      << "        const float v = (plane_out == 0) ? (sTile[idx]" << (add_diag_shift ? " + p.diag_shift" : "") << ") : 0.0f;\n"
       << "        const ulong off_d = base_p + ulong(gr) * ulong(G) + ulong(gr);\n";
   if (write_f32) out << "        " << dst_f32 << "[off_d] = v;\n";
   if (write_f16) out << "        " << dst_f16 << "[off_d] = half(v);\n";
@@ -602,7 +608,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
         << "      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i)\n"
         << "        if (c_pos.is_valid_element(i)) c_pos[i] -= c_neg[i];\n"
         << "    }\n";
-    detail::emit_m4_herm_mirror_store(out, true, "A_f", fp16 != 0, "A_h");
+    detail::emit_m4_herm_mirror_store(out, true, "A_f", fp16 != 0, "A_h", true);
     out << "  } else {\n"
         << "    constexpr auto desc_mul = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply);\n"
         << "    constexpr auto desc_acc = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), true, false, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
@@ -626,7 +632,7 @@ inline void emit_polar_v08_metal_leaf(std::ostringstream& out,
         << "      for (uint16_t i = 0; i < c_pos.get_capacity(); ++i)\n"
         << "        if (c_pos.is_valid_element(i)) c_pos[i] -= c_neg[i];\n"
         << "    }\n";
-    detail::emit_m4_herm_mirror_store(out, true, "A_f", fp16 != 0, "A_h");
+    detail::emit_m4_herm_mirror_store(out, true, "A_f", fp16 != 0, "A_h", true);
     out << "  }\n"
         << "}\n\n";
 
@@ -820,8 +826,8 @@ inline void emit_cu_tri_decode(std::ostringstream& out, int tile) {
 
 inline void emit_cu_gemm_plane_loop(std::ostringstream& out,
                                     const std::vector<std::vector<StableTerm>>& terms,
-                                    int d, bool wmma, const char* indent) {
-  if (!wmma) {
+                                    int d, int wmma_mode, const char* indent) {
+  if (wmma_mode == 0) {
     // 32x32 FP32 tiled accumulation into acc[2][2] (256 threads = 16x16)
     out << indent << "auto run_term = [&](int ap, int bp, float sgn) {\n"
         << indent << "  const float* Ap = L_buf + size_t(ap) * strideL;\n"
@@ -845,11 +851,13 @@ inline void emit_cu_gemm_plane_loop(std::ostringstream& out,
         << indent << "  }\n"
         << indent << "};\n";
   } else {
-    // 64x64 WMMA FP16->FP32 (4 warps = 128 threads, accumulates pos into c00..c11 and neg into n00..n11!)
+    const char* ty = (wmma_mode == 2) ? "__nv_bfloat16" : "__half";
+    const char* cvt = (wmma_mode == 2) ? "__float2bfloat16" : "__float2half";
+    // 64x64 WMMA (FP16 or BF16)->FP32 (4 warps = 128 threads, accumulates pos into c00..c11 and neg into n00..n11!)
     // Uses ONLY standard WMMA intrinsics (fill/load/mma/store) — zero fragment.x[] coupling!
     out << indent << "auto run_term = [&](int ap, int bp, float sgn) {\n"
-        << indent << "  const __half* Ap = L_buf + size_t(ap) * strideL;\n"
-        << indent << "  const __half* Bp = R_buf + size_t(bp) * strideR;\n"
+        << indent << "  const " << ty << "* Ap = L_buf + size_t(ap) * strideL;\n"
+        << indent << "  const " << ty << "* Bp = R_buf + size_t(bp) * strideR;\n"
         << indent << "  const bool is_neg = (sgn < 0.0f);\n"
         << indent << "  if (is_neg) has_neg = true;\n"
         << indent << "  for (int k0 = 0; k0 < K; k0 += 16) {\n"
@@ -857,14 +865,14 @@ inline void emit_cu_gemm_plane_loop(std::ostringstream& out,
         << indent << "      int idx = tid + step * 128;\n"
         << indent << "      int ar = idx >> 4, ac = idx & 15;\n"
         << indent << "      int gr = row0 + ar, gk = k0 + ac;\n"
-        << indent << "      sA[ar][ac] = (gr < M && gk < K) ? (tA ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : Ap[size_t(gr) * size_t(K) + size_t(gk)]) : __float2half(0.0f);\n"
+        << indent << "      sA[ar][ac] = (gr < M && gk < K) ? (tA ? Ap[size_t(gk) * size_t(M) + size_t(gr)] : Ap[size_t(gr) * size_t(K) + size_t(gk)]) : " << cvt << "(0.0f);\n"
         << indent << "      int br = idx >> 6, bc = idx & 63;\n"
         << indent << "      int bk = k0 + br, gn = col0 + bc;\n"
-        << indent << "      sB[br][bc] = (bk < K && gn < N) ? (tB ? Bp[size_t(gn) * size_t(K) + size_t(bk)] : Bp[size_t(bk) * size_t(N) + size_t(gn)]) : __float2half(0.0f);\n"
+        << indent << "      sB[br][bc] = (bk < K && gn < N) ? (tB ? Bp[size_t(gn) * size_t(K) + size_t(bk)] : Bp[size_t(bk) * size_t(N) + size_t(gn)]) : " << cvt << "(0.0f);\n"
         << indent << "    }\n"
         << indent << "    __syncthreads();\n"
-        << indent << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> fa0, fa1;\n"
-        << indent << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> fb0, fb1;\n"
+        << indent << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> fa0, fa1;\n"
+        << indent << "    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, " << ty << ", nvcuda::wmma::row_major> fb0, fb1;\n"
         << indent << "    nvcuda::wmma::load_matrix_sync(fa0, &sA[wr + 0][0], 24);\n"
         << indent << "    nvcuda::wmma::load_matrix_sync(fa1, &sA[wr + 16][0], 24);\n"
         << indent << "    nvcuda::wmma::load_matrix_sync(fb0, &sB[0][wc + 0], 72);\n"
@@ -967,13 +975,56 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
   }
   out << "}\n\n";
 
-  // 2. HERK, HERSQ, Polar B, Polar X in both FP32 (32x32 tile, 16x16 threads) & WMMA FP16 (64x64 tile, 128 threads)
-  for (int wmma = 0; wmma < 2; ++wmma) {
-    const std::string ty = wmma ? "__half" : "float";
-    const std::string sfx = wmma ? "_wmma_f16" : "_fp32";
-    const int TILE = wmma ? 64 : 32;
+  // 1b. Native BF16 Init & AOL Apply kernels (sm_80+ Ampere/Ada/Hopper/Blackwell B200)
+  out << "#if WB_HAS_CUDA_BF16\n"
+      << "__global__ void wb_cuda_polar_init_" << slug << "_f32_bf16(\n"
+      << "    const float* __restrict__ W, const float* __restrict__ sum_sq_buf,\n"
+      << "    float* __restrict__ X_f, __nv_bfloat16* __restrict__ X_bf, WbPolarStepParams p) {\n"
+      << "  const size_t gid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);\n"
+      << "  const size_t total = " << d << "ULL * size_t(p.M) * size_t(p.N);\n"
+      << "  if (gid >= total) return;\n"
+      << "  const float fnorm = sqrtf(" << d << ".0f * (sum_sq_buf[0] > 0.0f ? sum_sq_buf[0] : 0.0f));\n"
+      << "  const float inv_f = (fnorm < 1e-12f) ? 0.0f : (1.0f / (fnorm * p.safety + 1e-12f));\n"
+      << "  const float v = W[gid] * inv_f;\n"
+      << "  X_f[gid] = v;\n"
+      << "  if (X_bf) X_bf[gid] = __float2bfloat16(v);\n"
+      << "}\n\n"
+      << "__global__ void wb_cuda_polar_aol_apply_a_" << slug << "_f32_bf16(\n"
+      << "    float* __restrict__ A_f, __nv_bfloat16* __restrict__ A_bf, const float* __restrict__ s, WbPolarStepParams p) {\n"
+      << "  const uint32_t G = p.M, c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= G || c >= G) return;\n"
+      << "  const float sc = s[r] * s[c];\n"
+      << "  const size_t strideA = size_t(G) * size_t(G), pos = size_t(r) * size_t(G) + size_t(c);\n";
+  for (int c = 0; c < d; ++c) {
+    out << "  { const size_t off = " << c << "ULL * strideA + pos; const float v = A_f[off] * sc; A_f[off] = v; if (A_bf) A_bf[off] = __float2bfloat16(v); }\n";
+  }
+  out << "}\n\n"
+      << "__global__ void wb_cuda_polar_aol_apply_x_" << slug << "_f32_bf16(\n"
+      << "    float* __restrict__ X_f, __nv_bfloat16* __restrict__ X_bf, const float* __restrict__ s, WbPolarStepParams p) {\n"
+      << "  const uint32_t R = p.M, C = p.N, c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;\n"
+      << "  if (r >= R || c >= C) return;\n"
+      << "  const float sc = (p.tall == 0U) ? s[r] : s[c];\n"
+      << "  const size_t strideX = size_t(R) * size_t(C), pos = size_t(r) * size_t(C) + size_t(c);\n";
+  for (int c = 0; c < d; ++c) {
+    out << "  { const size_t off = " << c << "ULL * strideX + pos; const float v = X_f[off] * sc; X_f[off] = v; if (X_bf) X_bf[off] = __float2bfloat16(v); }\n";
+  }
+  out << "}\n"
+      << "#endif\n\n";
 
-    auto emit_cu_herm_write = [&](const char* f32_ptr, const char* f16_ptr, bool fuse_b) {
+  // 2. HERK (+diag_shift), HERSQ, Polar B, Polar X in FP32, WMMA FP16, & WMMA BF16 (sm_80+)
+  for (int wmma_mode = 0; wmma_mode < 3; ++wmma_mode) {
+    const bool wmma = (wmma_mode > 0);
+    const bool is_bf16 = (wmma_mode == 2);
+    const std::string ty = is_bf16 ? "__nv_bfloat16" : (wmma ? "__half" : "float");
+    const std::string low_ty = is_bf16 ? "__nv_bfloat16" : "__half";
+    const std::string cvt_low = is_bf16 ? "__float2bfloat16" : "__float2half";
+    const std::string sfx = is_bf16 ? "_wmma_bf16" : (wmma ? "_wmma_f16" : "_fp32");
+    const int TILE = wmma ? 64 : 32;
+    if (is_bf16) {
+      out << "#if WB_HAS_CUDA_BF16\n";
+    }
+
+    auto emit_cu_herm_write = [&](const char* f32_ptr, const char* low_ptr, bool fuse_b, bool add_diag_shift) {
       if (!wmma) {
         out << "  const size_t base_p = size_t(plane_out) * strideA;\n"
             << "  const float vals[2][2] = {{acc00, acc01}, {acc10, acc11}};\n"
@@ -988,11 +1039,11 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
             << "          const size_t off_l = base_p + size_t(gc) * size_t(G) + size_t(gr);\n"
             << "          const float mv = (plane_out == 0) ? raw_v : -raw_v;\n";
         if (f32_ptr) out << "          if (" << f32_ptr << ") { " << f32_ptr << "[off_u] = raw_v; " << f32_ptr << "[off_l] = mv; }\n";
-        if (f16_ptr) out << "          if (" << f16_ptr << ") { " << f16_ptr << "[off_u] = __float2half(raw_v); " << f16_ptr << "[off_l] = __float2half(mv); }\n";
+        if (low_ptr) out << "          if (" << low_ptr << ") { " << low_ptr << "[off_u] = " << cvt_low << "(raw_v); " << low_ptr << "[off_l] = " << cvt_low << "(mv); }\n";
         out << "        } else if (gr == gc) {\n"
-            << "          const float dv = (plane_out == 0) ? raw_v : 0.0f;\n";
+            << "          const float dv = (plane_out == 0) ? (raw_v" << (add_diag_shift ? " + p.diag_shift" : "") << ") : 0.0f;\n";
         if (f32_ptr) out << "          if (" << f32_ptr << ") " << f32_ptr << "[off_u] = dv;\n";
-        if (f16_ptr) out << "          if (" << f16_ptr << ") " << f16_ptr << "[off_u] = __float2half(dv);\n";
+        if (low_ptr) out << "          if (" << low_ptr << ") " << low_ptr << "[off_u] = " << cvt_low << "(dv);\n";
         out << "        }\n"
             << "      }\n"
             << "    }\n"
@@ -1033,11 +1084,11 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
             << "        const size_t off_l = base_p + size_t(gc) * size_t(G) + size_t(gr);\n"
             << "        const float mv = (plane_out == 0) ? raw_v : -raw_v;\n";
         if (f32_ptr) out << "        if (" << f32_ptr << ") { " << f32_ptr << "[off_u] = raw_v; " << f32_ptr << "[off_l] = mv; }\n";
-        if (f16_ptr) out << "        if (" << f16_ptr << ") { " << f16_ptr << "[off_u] = __float2half(raw_v); " << f16_ptr << "[off_l] = __float2half(mv); }\n";
+        if (low_ptr) out << "        if (" << low_ptr << ") { " << low_ptr << "[off_u] = " << cvt_low << "(raw_v); " << low_ptr << "[off_l] = " << cvt_low << "(mv); }\n";
         out << "      } else if (gr == gc) {\n"
-            << "        const float dv = (plane_out == 0) ? raw_v : 0.0f;\n";
+            << "        const float dv = (plane_out == 0) ? (raw_v" << (add_diag_shift ? " + p.diag_shift" : "") << ") : 0.0f;\n";
         if (f32_ptr) out << "        if (" << f32_ptr << ") " << f32_ptr << "[off_u] = dv;\n";
-        if (f16_ptr) out << "        if (" << f16_ptr << ") " << f16_ptr << "[off_u] = __float2half(dv);\n";
+        if (low_ptr) out << "        if (" << low_ptr << ") " << low_ptr << "[off_u] = " << cvt_low << "(dv);\n";
         out << "      }\n"
             << "    }\n"
             << "  }\n";
@@ -1053,8 +1104,8 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
         out << "  const int tid = int(threadIdx.x);\n"
             << "  const int wid = tid >> 5;\n"
             << "  const int wr = (wid >> 1) * 32, wc = (wid & 1) * 32;\n"
-            << "  __shared__ __half sA[64][24];\n"
-            << "  __shared__ __half sB[16][72];\n"
+            << "  __shared__ " << ty << " sA[64][24];\n"
+            << "  __shared__ " << ty << " sB[16][72];\n"
             << "  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11, n00, n01, n10, n11;\n"
             << "  nvcuda::wmma::fill_fragment(c00, 0.0f); nvcuda::wmma::fill_fragment(c01, 0.0f);\n"
             << "  nvcuda::wmma::fill_fragment(c10, 0.0f); nvcuda::wmma::fill_fragment(c11, 0.0f);\n"
@@ -1065,9 +1116,9 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
       (void)is_square;
     };
 
-    // 2a. wb_cuda_herk_{h,c}_{fp32,wmma_f16}
+    // 2a. wb_cuda_herk_{h,c}_{fp32,wmma_f16,wmma_bf16} (with in-register +p.diag_shift on real diagonal!)
     out << "__global__ void wb_cuda_herk_" << slug << sfx << "(\n"
-        << "    const " << ty << "* __restrict__ X, float* __restrict__ A_f, __half* __restrict__ A_h, WbPolarStepParams p) {\n"
+        << "    const " << ty << "* __restrict__ X, float* __restrict__ A_f, " << low_ty << "* __restrict__ A_h, WbPolarStepParams p) {\n"
         << "  const uint32_t G = p.M;\n"
         << "  const int M = int(G), N = int(G), K = int(p.K), plane_out = int(blockIdx.z);\n"
         << "  if (plane_out >= " << d << ") return;\n";
@@ -1078,14 +1129,14 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
         << "  const bool tA = (p.tall != 0U), tB = (p.tall == 0U);\n";
     emit_cu_preamble(true);
     out << "  if (p.tall == 0U) {\n";
-    cu_detail::emit_cu_gemm_plane_loop(out, terms_dA, d, wmma != 0, "    ");
+    cu_detail::emit_cu_gemm_plane_loop(out, terms_dA, d, wmma_mode, "    ");
     out << "  } else {\n";
-    cu_detail::emit_cu_gemm_plane_loop(out, terms_dB, d, wmma != 0, "    ");
+    cu_detail::emit_cu_gemm_plane_loop(out, terms_dB, d, wmma_mode, "    ");
     out << "  }\n";
-    emit_cu_herm_write("A_f", "A_h", false);
+    emit_cu_herm_write("A_f", "A_h", false, true);
     out << "}\n\n";
 
-    // 2b. wb_cuda_hersq_{h,c}_{fp32,wmma_f16}
+    // 2b. wb_cuda_hersq_{h,c}_{fp32,wmma_f16,wmma_bf16}
     out << "__global__ void wb_cuda_hersq_" << slug << sfx << "(\n"
         << "    const " << ty << "* __restrict__ A, float* __restrict__ A2_f, WbPolarStepParams p) {\n"
         << "  const uint32_t G = p.M;\n"
@@ -1097,14 +1148,14 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
         << "  const size_t strideL = strideA, strideR = strideA;\n"
         << "  const bool tA = false, tB = false;\n";
     emit_cu_preamble(true);
-    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma != 0, "  ");
-    emit_cu_herm_write("A2_f", nullptr, false);
+    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma_mode, "  ");
+    emit_cu_herm_write("A2_f", nullptr, false, false);
     out << "}\n\n";
 
-    // 2c. wb_cuda_polar_b_{h,c}_{fp32,wmma_f16}
+    // 2c. wb_cuda_polar_b_{h,c}_{fp32,wmma_f16,wmma_bf16}
     out << "__global__ void wb_cuda_polar_b_" << slug << sfx << "(\n"
         << "    const " << ty << "* __restrict__ A_in, const float* __restrict__ A_f,\n"
-        << "    float* __restrict__ B_f, __half* __restrict__ B_h, WbPolarStepParams p) {\n"
+        << "    float* __restrict__ B_f, " << low_ty << "* __restrict__ B_h, WbPolarStepParams p) {\n"
         << "  const uint32_t G = p.M;\n"
         << "  const int M = int(G), N = int(G), K = int(G), plane_out = int(blockIdx.z);\n"
         << "  if (plane_out >= " << d << ") return;\n";
@@ -1114,14 +1165,14 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
         << "  const size_t strideL = strideA, strideR = strideA;\n"
         << "  const bool tA = false, tB = false;\n";
     emit_cu_preamble(true);
-    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma != 0, "  ");
-    emit_cu_herm_write("B_f", "B_h", true);
+    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma_mode, "  ");
+    emit_cu_herm_write("B_f", "B_h", true, false);
     out << "}\n\n";
 
-    // 2d. wb_cuda_polar_x_{h,c}_{fp32,wmma_f16}
+    // 2d. wb_cuda_polar_x_{h,c}_{fp32,wmma_f16,wmma_bf16}
     out << "__global__ void wb_cuda_polar_x_" << slug << sfx << "(\n"
         << "    const " << ty << "* __restrict__ B_in, const " << ty << "* __restrict__ X_in,\n"
-        << "    const float* __restrict__ X_fi, float* __restrict__ X_fo, __half* __restrict__ X_ho, WbPolarStepParams p) {\n"
+        << "    const float* __restrict__ X_fi, float* __restrict__ X_fo, " << low_ty << "* __restrict__ X_ho, WbPolarStepParams p) {\n"
         << "  const int M = int(p.M), N = int(p.N), K = int(p.K), plane_out = int(blockIdx.z);\n"
         << "  if (plane_out >= " << d << ") return;\n"
         << "  const int row0 = int(blockIdx.y) * " << TILE << ", col0 = int(blockIdx.x) * " << TILE << ";\n"
@@ -1134,7 +1185,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
         << "  const size_t strideR = is_tall ? strideB : strideX;\n"
         << "  const bool tA = false, tB = false;\n";
     emit_cu_preamble(false);
-    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma != 0, "  ");
+    cu_detail::emit_cu_gemm_plane_loop(out, terms_fwd, d, wmma_mode, "  ");
     if (!wmma) {
       out << "  const size_t base_p = size_t(plane_out) * strideX;\n"
           << "  const float vals[2][2] = {{acc00, acc01}, {acc10, acc11}};\n"
@@ -1144,7 +1195,7 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
           << "      const size_t off = base_p + size_t(gr) * size_t(N) + size_t(gc);\n"
           << "      const float v = p.a_t * X_fi[off] + vals[dr][dc];\n"
           << "      X_fo[off] = v;\n"
-          << "      if (X_ho) X_ho[off] = __float2half(v);\n"
+          << "      if (X_ho) X_ho[off] = " << cvt_low << "(v);\n"
           << "    }\n"
           << "  }\n";
     } else {
@@ -1180,11 +1231,14 @@ inline void emit_polar_v08_cuda_leaf(std::ostringstream& out,
           << "      const size_t off = base_p + size_t(gr) * size_t(N) + size_t(gc);\n"
           << "      const float v = p.a_t * X_fi[off] + pos_reg[step];\n"
           << "      X_fo[off] = v;\n"
-          << "      if (X_ho) X_ho[off] = __float2half(v);\n"
+          << "      if (X_ho) X_ho[off] = " << cvt_low << "(v);\n"
           << "    }\n"
           << "  }\n";
     }
     out << "}\n\n";
+    if (is_bf16) {
+      out << "#endif  // WB_CUDA_HOST_MOCK || !__CUDA_ARCH__ || __CUDA_ARCH__ >= 800\n\n";
+    }
   }
 }
 

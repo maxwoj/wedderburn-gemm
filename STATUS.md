@@ -1,14 +1,15 @@
 # `wedderburn-gemm` — Producer Status & CirnoMars Sync Dashboard
 
 > **Role:** Single-file producer status tracker for companion consumer repository **`CirnoMars`** (`https://github.com/maxwoj/CirnoMars`, local `../MARS`).
-> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.10`** superset)
-> **Last Updated:** `2026-12-31 22:00 CET`
+> **Target Consumer Contract:** `../MARS/research/specs/wedderburn-gemm-contract.md` (**`CONTRACT_VERSION: v0.1`** – **`v0.11`** superset)
+> **Last Updated:** `2027-01-01 02:15 CET`
 
 ---
 
 ## 1. Current State Summary
 
-- **Active Phase:** **Phase 10 (`v0.10`) Complete on `main` (`Exp 015`) — Bounded-Coefficient $O(d \log d)$ Abelian Butterfly Pass & Machine-Checked Lean `v4.34.1` Bilinear Certificates!**
+- **Active Phase:** **Phase 11 (`v0.11`) Complete on `main` (`Exp 016`) — In-Pack `NF4`/`NF3` STE QAT, Zero-Alloc NEON `NF4_G32` Multi-Core Merge, `Soft Musec` `HERK` Damping + `F-PE5`, & Native CUDA `BF16` WMMA!**
+  - **Phase 11 (`Exp 016`):** In-pack `NF4_G32` / `NF3_G16` STE fake-quant QAT inside `QuatH 8M` weight packing (`wb_wbpack_h_8m_*` on Metal 4 & CUDA: `0.00e+00` FP32 error, `0` ULP FP16/BF16, `0` diffs vs `v0.10` when `qat_mode=0`; M5 Pro `D=3072` `768×1536` `0.147 / 0.289 / 0.571 ms`, `0` extra dispatches) + zero-allocation L1-tiled ARM64 NEON `NF4_G32` `QuatH` multi-core merge (`wb_nf4_g32_merge_h_neon` + C11 `wb_c_nf4_g32_merge_h`: `0` nibble diffs across `n_banks ∈ {2..8}`, signed task-arithmetic, & `preserve_group_rms`; full `13.50 MiB` `QuatH_D3072` composite bank in **`3.24–3.71 ms`**, `0 B` heap alloc) + `Soft Musec` `diag_shift` (`+d²I`) in-register inside `wb_herk_*` (bitwise `||A - A^*||_max == 0.0`, `D=4608` `20×` spike `F-PE5` `f16_vs_f32 = 8.88e-04`, `5.19×` M4 FP16 speedup, FP64 `H-equiv = 2.27e-15`) + native CUDA/WMMA `BF16` `QuatH 8M`/STABLE/`HERK`/`Polar Express`/QAT path (`relL2 = 2.44e-03` at `scale=1e5`, `>65,504` FP16-overflow immunity, `0 NaN/Inf`; host-mock `[PROVEN]`, `B200` silicon `[HYPOTHESIS]`).
   - **Phase 10 (`Exp 015`):** Automatic structure-constant abelian group detector (`src/abelian_butterfly.hpp`: FWHT `d=4..256`, Radix-2 Real-DFT, Good–Thomas CRT `n=6..60`, `|c| <= 1`, `kappa_2 = 1`, `3.20×`–`68.52×` CPU speedup & `0.293 ms` = `229 GB/s` / `84%` M5 Pro DRAM ceiling on zero-spill unrolled Metal 4!) + constructive Lean `v4.34.1` kernel certificates (`formal/lean4/`, `tools/verify_lean_certs.sh`: `8/8` theorems certifying `Gauss 3M`, `Howell–Lafon 8M`, `Cayley–Dickson 32M`, Octonion non-associativity & alternativity, and universal BCS cyclic-transpose adjoints with `0` `sorryAx` and `0` `Classical.choice`, locked `0`-diff against C++ runtime tables!).
   - **Phase 9 (`Exp 014`):** Clean-room ARM64 NEON `NF4_G32` (`0.5625 B/w`, `22.03×` vs Dense FP32 / `2.45×` vs Dense W8A8 at `15.19 MiB` on `D=3072` `QuatH`!) & `NF3_G16_U8` (`0.4375 B/w`, `14.47×` vs FP32 / `1.61×` vs W8A8 at `11.87 MiB`; `18 KiB` L1 embryo `250 ktok/s`) + Metal 4 in-register `NF4_G32` (`6/6` PASS `≤ 2.45e-04`, `0 B` dequant scratch) + Blackwell `sm_120a` `NVFP4_G16` (`E2M1` + `UE4M3`, guarded PTX `mxf4nvf4.m16n8k64` + bit-exact portable fallback `≤ 2.80e-07`, `26.88M QuatH` = `14.42 MiB`) + pure-C++20 `-fno-exceptions -fno-rtti` zero-spill 3D Pareto autotuner (`wb_autotune`, `0` spill violations across 6 targets) + pure C11-linkable `wedderburn_c_api.h` + structured `wb_diagnose_support(...)` + `tools/check_clean_release.sh` (`0` PII/path leaks).
   - **Phase 8 (`Exp 013`):** 1D upper-triangle Hermitian `HERK`/`HERSQ`/`polar_b` (`||A - A^*||_max == 0.0`, `~46%–48%` FLOP cut) + fused `AOL_QuatH`/`AOL_C` + 3-dispatch/iter in-register `Polar Express` (`8 → 3` dispatches/iter, zero `A2`/`Xn`/`cast16`/`axpby`) across both Apple Metal 4 (`232` functions) and portable CUDA/WMMA (`B200` prep). Cuts Apple M5 Pro `D = 3072` (`26.88M`) 8-slot `QuatH` `Opt` GPU time **`2.03×`** (`F-PE5`: `248.9 → 122.4 ms`) and **`2.36×`** (`AOL+PE4`: `231.4 → 98.1 ms`, `2.54×` vs `v0.7 PE5`), with `AOL+PE4` M4 FP16 `relL2 = 1.43e-03..2.98e-03`!
@@ -17,17 +18,18 @@
   - **Phase 6A (`Exp 010`):** `50/50` CPU/CUDA-mock + `13/13` Metal 4 torture gates + `4/4` `UBSan/BoundsSan/libc++-debug/MallocGuardEdges` suites PASS (`0` warnings, `0` failures); fixed universal $O(d)$-invariant `scale_alpha` for non-uniform direct sums (`R ⊕ C ⊕ H`, `M_2(R) ⊕ C`).
   - **Phase 5B (`Exp 009`):** Production CUDA bundle (`wedderburn_cuda.cuh` + `wedderburn_cuda_cublas.cuh` + `exports/cirnomars_v0.5_cuda/` + `./tools/run_cuda_bench.sh`) verified `18/18 PASS` on host-mock and waiting on cloud NVIDIA hardware (`[HYPOTHESIS]`).
 - **Latest Exported Bundles for `CirnoMars` (all merged & locked on `main`):**
-  - **`exports/cirnomars_v0.9/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.8`, adding ARM64 NEON `NF4_G32` & `NF3_G16_U8`, Metal 4 in-register `NF4_G32`, Blackwell `sm_120a` `NVFP4_G16`, pure C11 `wedderburn_c_api.h`, `-fno-exceptions -fno-rtti` verification, structured `wb_diagnose_support`, and deterministic `wb_schedule_lock.json` — [MANIFEST.md](./exports/cirnomars_v0.9/MANIFEST.md)):*
-    - `wedderburn_abi.h` — SHA-256 `282a893f94ed54d02ea77a54855f2b2146501a438ef076f61a6295db46e1ea6b`
-    - `wedderburn_c_api.h` — SHA-256 `a752286072e974982ad671262ec578e1b54bbf5aed890162a241b6f06a1a26cb`
-    - `wedderburn_cpu.h` — SHA-256 `b80c042e32c808c970b60c0e6c853291c2a56122a3df4ce136925a302b75d901`
-    - `wedderburn_kernels.metal` — SHA-256 `61471a7b2820c224d97418bf5b568eb2e33c7f46eba0699aae6e3e7d13a00b3d`
+  - **`exports/cirnomars_v0.11/`** *(Latest unified drop-in bundle — 100% backward-compatible superset of `v0.9`/`v0.10`, adding in-pack `NF4_G32`/`NF3_G16` STE QAT in `QuatH 8M` pack, zero-alloc NEON `NF4_G32` multi-core merge + C11 `wb_c_nf4_g32_merge_h`, `Soft Musec` `diag_shift` in `HERK` + `F-PE5`, and native CUDA/WMMA `BF16` `QuatH 8M`/`Polar Express` — [MANIFEST.md](./exports/cirnomars_v0.11/MANIFEST.md)):*
+    - `wedderburn_abi.h` — SHA-256 `25829e5e16f45eb4fbc0618b99f2ecf91396430990fd859b77090c42c04acb10`
+    - `wedderburn_c_api.h` — SHA-256 `f06b99761fdc3cacd7fd37d52b956364f981aee50eafcb355d9e611916966353`
+    - `wedderburn_cpu.h` — SHA-256 `b9ba6365fd36b4002b9cba003ecc11cb19823d23b603ac900e3dac520f716041`
+    - `wedderburn_kernels.metal` — SHA-256 `497bcaf9a5ef5937aa8e769b144f07bd58c61845ea0b92f0dbfcb6d6668b3690`
     - `wedderburn_fused1d.metal` — SHA-256 `53f802b295d727697ca02acc539c2183f0122603162e69a96fe8b45e4f434d0e`
     - `wedderburn_octonion.h` — SHA-256 `1a62c9d03cc3a8cba095bc57b1bd5417c4e6e0ea8a65465ba9b7f948fae813b0`
     - `wedderburn_mps.h` — SHA-256 `977e2b1b6c8340d8fea093217734138552287f0bff2eecad1e98710fa3ef00c1`
-    - `wedderburn_cuda.cuh` — SHA-256 `3855cbdc39a074a0ee2a0277d36b6af24fc5caecffca1e1d2029161bd9d872c2`
-    - `wedderburn_cuda_cublas.cuh` — SHA-256 `53858307958c6b77c5e72c384262e8ed5c7af57d39bb8b15a8883bd48b4e2d17`
+    - `wedderburn_cuda.cuh` — SHA-256 `1ac308ec7010376fecf32b2bcb3a306ca5be56d0a77f3d54708bbddd5d055277`
+    - `wedderburn_cuda_cublas.cuh` — SHA-256 `2ca88ebfd6bdb563ce13ea95852f4a7dc680fd980fd54574fe6c8c3bb2018a55`
     - `wb_schedule_lock.json` — SHA-256 `d7ce7064d35ea8be6509903b0c510c7f79a90bfa28f7a86cea1c3e9b086c2d1c`
+  - **`exports/cirnomars_v0.9/`** *(locked Phase 9 unified bundle — [MANIFEST.md](./exports/cirnomars_v0.9/MANIFEST.md))*
   - **`exports/cirnomars_v0.8/`** *(locked Phase 8 unified bundle — [MANIFEST.md](./exports/cirnomars_v0.8/MANIFEST.md))*
   - **`exports/cirnomars_v0.7/`** *(locked Phase 7 unified bundle — [MANIFEST.md](./exports/cirnomars_v0.7/MANIFEST.md))*
   - **`exports/cirnomars_v0.6/`** *(locked Phase 6B unified bundle — [MANIFEST.md](./exports/cirnomars_v0.6/MANIFEST.md))*
@@ -37,7 +39,7 @@
 
 ---
 
-## 2. `CirnoMars` Contract Checklist (`CONTRACT_VERSION v0.1` – `v0.9`)
+## 2. `CirnoMars` Contract Checklist (`CONTRACT_VERSION v0.1` – `v0.11`)
 
 | Contract Item | Requirement Summary | Status | Evidence / Experiment Log |
 | :---: | :--- | :---: | :--- |
@@ -63,13 +65,14 @@
 | **`Phase 8` (`v0.8`)** | Native Hermitian `HERK`/`HERSQ`, Fused `AOL_QuatH`/`AOL_C`, Fused In-Register `Polar Express` (`Metal 4` & `CUDA`) | **`[PROVEN]` (M5/Mock) / `[HYPOTHESIS]` (`B200`)** | [Exp 013](./research/experiments/013-phase8-v08-herk-aol-polar-express.md): `||A-A^*||_max == 0.0`, `10/10` Metal 4 + `6/6` CUDA/WMMA `-Werror` + `5/5` sanitizers PASS; `D=3072` 8-slot `Opt` **`2.03×`** (`F-PE5`: `248.9→122.4 ms`) & **`2.36×`** (`AOL+PE4`: `231.4→98.1 ms`, `relL2 = 1.43e-3..2.98e-3`); exported [v0.8](./exports/cirnomars_v0.8/MANIFEST.md) |
 | **`Phase 9` (`v0.9`)** | Sub-Byte Algebraic Decode (`NF4_G32`, `NF3_G16_U8`, `NVFP4_G16`), Zero-Spill Autotuner (`wb_autotune`), Pure C11 `-fno-exceptions -fno-rtti` ABI & PII Gate | **`[PROVEN]` (M5/Mock) / `[HYPOTHESIS]` (`B200`)** | [Exp 014](./research/experiments/014-phase9-v09-subbyte-autotune-abi.md): `D=3072` `QuatH NF4_G32` (`15.19 MiB`) **`22.03×`** vs FP32 / **`2.45×`** vs W8A8 (`337.3 Eff GF/s`), `NF3_G16_U8` (`11.87 MiB`) **`14.47×`** / **`1.61×`**, `18 KiB` embryo `250 ktok/s`; Metal 4 `NF4_G32` `6/6` PASS `≤ 2.45e-4`; CUDA `NVFP4_G16` `5/5` PASS `≤ 2.80e-7` (`14.42 MiB` `26.88M` L2); `wb_autotune` `0` spills; C11 + `11/11` reg + `8/8` san + `check_clean_release` PASS; exported [v0.9](./exports/cirnomars_v0.9/MANIFEST.md) |
 | **`Phase 10` (`v0.10`)** | Bounded-Coefficient $O(d \log d)$ Abelian Butterfly Pass (FWHT / Radix-2 / Good–Thomas CRT) & Machine-Checked Lean `v4.34.1` Bilinear Certificates | **`[PROVEN]`** | [Exp 015](./research/experiments/015-phase10-abelian-butterfly-lean4-certs.md): `31/31` abelian detection & fail-closed PASS (`||F^T F - I|| <= 6.92e-15`, `|c| <= 1`), CPU FWHT **`3.20×`–`68.52×`** speedup (`d=32..256`), Metal 4 zero-spill **`0.293 ms`** (`229 GB/s` = `84%` DRAM peak); Lean `v4.34.1` **`8/8`** constructive theorems (`0` `sorryAx`, `0` `Classical.choice`, **`0` diff** vs C++ `3M`/`8M`/`32M` tables); `12/12` reg + `9/9` san PASS |
+| **`Phase 11` (`v0.11`)** | In-Pack `NF4_G32`/`NF3_G16` STE QAT, Zero-Alloc NEON `NF4_G32` Multi-Core Merge, `Soft Musec` `HERK` `diag_shift` + `F-PE5`, & Native CUDA `BF16` WMMA | **`[PROVEN]` (M5/Mock) / `[HYPOTHESIS]` (`B200`)** | [Exp 016](./research/experiments/016-phase11-v011-qat-merge-softmusec-bf16.md): QAT `0.00e+00` FP32 / `0` ULP FP16 (`D=3072` `0.147/0.289/0.571 ms`); NEON merge `0` nibble diffs & **`3.24–3.71 ms`** on `13.50 MiB` `QuatH_D3072` (`0 B` heap alloc); `HERK(diag_shift)` bitwise `asym = 0.0`, `D=4608` `20×` spike `F-PE5` `8.88e-04` (`5.19×` M4 FP16); CUDA `BF16` `>65,504` overflow immunity `2.44e-03` (`0 NaN/Inf`); `13/13` reg + `11/11` san + Lean + clean-release PASS; exported [v0.11](./exports/cirnomars_v0.11/MANIFEST.md) |
 
 ---
 
-## 3. Latest Consumer Handoff (`exports/cirnomars_v0.9/`)
+## 3. Latest Consumer Handoff (`exports/cirnomars_v0.11/`)
 
-Downstream consumers (`CirnoMars` or any C11/C++20 `-fno-exceptions -fno-rtti` runtime) can vendor [`exports/cirnomars_v0.9/`](./exports/cirnomars_v0.9/MANIFEST.md) directly as a 100% backward-compatible drop-in superset of `v0.8`:
+Downstream consumers (`CirnoMars` or any C11/C++20 `-fno-exceptions -fno-rtti` runtime) can vendor [`exports/cirnomars_v0.11/`](./exports/cirnomars_v0.11/MANIFEST.md) directly as a 100% backward-compatible drop-in superset of `v0.9`/`v0.10`:
 
-- **Verify integrity:** Run `./tools/check_clean_release.sh` (verifies all `10` SHA-256 checksums in `exports/cirnomars_v0.9/MANIFEST.md` and `0` PII/path leaks).
-- **C++20 / Metal 4 / CUDA integration:** Include `wedderburn_abi.h`, `wedderburn_cpu.h`, `wedderburn_kernels.metal` (and optionally `wedderburn_cuda.cuh`, `wedderburn_fused1d.metal`, `wedderburn_octonion.h`, `wedderburn_mps.h`).
-- **Pure C11 / external graph-compiler integration:** Include `wedderburn_c_api.h` and compile one C++20 `-fno-exceptions -fno-rtti` translation unit with `#define WB_C_API_IMPLEMENTATION` to link `wb_c_diagnose_support`, `wb_c_gemm_fwd`, `wb_c_gemv_sdot`, `wb_c_gemv_nf4`, and `wb_c_gemv_nf3`.
+- **Verify integrity:** Run `./tools/check_clean_release.sh` (verifies all `10` SHA-256 checksums in `exports/cirnomars_v0.11/MANIFEST.md` and `exports/cirnomars_v0.9/MANIFEST.md` with `0` PII/path leaks).
+- **C++20 / Metal 4 / CUDA integration:** Include `wedderburn_abi.h`, `wedderburn_cpu.h`, `wedderburn_kernels.metal` (and optionally `wedderburn_cuda.cuh`, `wedderburn_cuda_cublas.cuh`, `wedderburn_fused1d.metal`, `wedderburn_octonion.h`, `wedderburn_mps.h`).
+- **Pure C11 / external graph-compiler integration:** Include `wedderburn_c_api.h` and compile one C++20 `-fno-exceptions -fno-rtti` translation unit with `#define WB_C_API_IMPLEMENTATION` to link `wb_c_diagnose_support`, `wb_c_gemm_fwd`, `wb_c_gemv_sdot`, `wb_c_gemv_nf4`, `wb_c_gemv_nf3`, and `wb_c_nf4_g32_merge_h`.

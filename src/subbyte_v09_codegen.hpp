@@ -122,6 +122,7 @@ inline WbSupportDiagnostic wb_diagnose_support(const char* alg_slug,
   const bool is_nf3 = wb_streq_local(prec, "nf3_g16_u8");
   const bool is_nvfp4 = wb_streq_local(prec, "nvfp4_g16");
   const bool is_w8 = wb_streq_local(prec, "w8");
+  const bool is_bf16 = wb_streq_local(prec, "bf16");
 
   if (is_polar) {
     d.supported = 1U; d.code = WB_SUPPORT_OK; d.recommended_regime = WB_REGIME_HERK_POLAR;
@@ -184,7 +185,13 @@ inline WbSupportDiagnostic wb_diagnose_support(const char* alg_slug,
   if (is_cuda) {
     if (is_nf3) {
       d.code = WB_SUPPORT_ERR_UNSUPPORTED_PRECISION;
-      d.reason = "nf3_g16_u8 targets ARM64 NEON (use nvfp4_g16, fp16, or fp32 on CUDA)";
+      d.reason = "nf3_g16_u8 targets ARM64 NEON (use nvfp4_g16, bf16, fp16, or fp32 on CUDA)";
+      return d;
+    }
+    if (is_bf16) {
+      d.supported = 1U; d.code = WB_SUPPORT_OK; d.recommended_regime = WB_REGIME_PACKED_M4_WMMA;
+      d.tile_m = 64U; d.tile_n = 64U; d.tile_k = 16U; d.smem_bytes = 26624U; d.est_regs = 88U;
+      d.reason = "ok: CUDA sm_80+ native BF16->FP32 WMMA / cuBLAS QuatH 8M & Polar Express (max 3.4e38)";
       return d;
     }
     if (is_nvfp4) {
@@ -1452,6 +1459,12 @@ size_t wb_c_quantize_nf3_bytes(const void* handle);
 int    wb_c_gemv_nf3(const char* alg_slug, const float* x, const void* nf3_handle,
                      float* y, float alpha, float beta);
 
+/* Phase 11 (v0.11): Zero-allocation L1-tiled ARM64 NEON NF4_G32 QuatH multi-core merge */
+int    wb_c_nf4_g32_merge_h(uint8_t* out_q, float* out_scales,
+                            const uint8_t* const* in_q, const float* const* in_scales,
+                            const float* weights, int n_banks,
+                            size_t Ka, size_t Na, int preserve_group_rms);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
@@ -1601,6 +1614,19 @@ int wb_c_gemv_nf3(const char* alg_slug, const float* x, const void* nf3_handle, 
   else if (k == 2) wb_cpu::wb_gemv_nf3_cl30_neon(x, b->alg, y, alpha, beta);
   else if (k == 3) wb_cpu::wb_spinor_gemv_nf3_cl30_neon(x, b->alg, y, alpha, beta);
   else             wb_cpu::wb_gemv_nf3_d4_neon(x, b->alg, y, alpha, beta);
+  return 0;
+}
+
+int wb_c_nf4_g32_merge_h(uint8_t* out_q, float* out_scales,
+                         const uint8_t* const* in_q, const float* const* in_scales,
+                         const float* weights, int n_banks,
+                         size_t Ka, size_t Na, int preserve_group_rms) {
+  if (!out_q || !out_scales || !in_q || !in_scales || !weights ||
+      n_banks < 1 || n_banks > 8 || Ka == 0U || Na == 0U) {
+    return WB_SUPPORT_ERR_ZERO_DIM;
+  }
+  wb_cpu::wb_nf4_g32_merge_h_neon(out_q, out_scales, in_q, in_scales,
+                                  weights, n_banks, Ka, Na, preserve_group_rms != 0);
   return 0;
 }
 
